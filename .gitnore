@@ -1,0 +1,10 @@
+# данные и секреты
+warnings.db
+*.db
+config.py
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
