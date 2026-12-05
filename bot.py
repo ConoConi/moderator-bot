@@ -50,7 +50,7 @@ COMMAND_ALIASES = {
 }
 
 
-def parse_command(text):
+def parse_text(text, surf_only=False):
     """Parse text, return (canonical_name, args) or (None, None)."""
     if not text:
         return None, None
@@ -59,7 +59,7 @@ def parse_command(text):
         return None, None
     lower = stripped.lower()
 
-    # "серф <command>" prefix (works always, and is the only way in SURF_ONLY mode)
+    # "серф <command>" prefix (works always; the only way when surf_only is enabled)
     if lower.startswith("серф "):
         body = stripped[4:].strip()
         if not body:
@@ -72,9 +72,16 @@ def parse_command(text):
         canonical = COMMAND_ALIASES.get(word.lower())
         return (canonical, args) if canonical else (None, None)
 
-    if SURF_ONLY:
+    # режим серф / mode серф toggle (always recognized)
+    if lower in ("режим серф", "режим серф вкл", "mode серф", "mode серф on"):
+        return "modesurf", "on"
+    if lower in ("режим выкл", "режим серф выкл", "режим серф off", "mode off", "mode серф off"):
+        return "modesurf", "off"
+
+    if surf_only:
         return None, None
 
+    # regular prefixes
     if stripped[0] not in PREFIXES:
         return None, None
     body = stripped[1:].strip()
@@ -120,6 +127,12 @@ def db_connect():
             user_id INTEGER PRIMARY KEY,
             username TEXT,
             full_name TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS chat_settings (
+            chat_id INTEGER PRIMARY KEY,
+            surf_only INTEGER
         )"""
     )
     return conn
@@ -201,6 +214,27 @@ def is_global_banned(user_id):
         return row is not None
 
 
+def get_chat_surf_only(chat_id):
+    """Return Surf-only mode for a chat. Falls back to the global SURF_ONLY default."""
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT surf_only FROM chat_settings WHERE chat_id=?", (chat_id,)
+        ).fetchone()
+    if row is not None:
+        return bool(row[0])
+    return SURF_ONLY
+
+
+def set_chat_surf_only(chat_id, enabled):
+    with db_connect() as conn:
+        conn.execute(
+            """INSERT INTO chat_settings (chat_id, surf_only) VALUES (?, ?)
+               ON CONFLICT(chat_id) DO UPDATE SET surf_only=excluded.surf_only""",
+            (chat_id, 1 if enabled else 0),
+        )
+        conn.commit()
+
+
 # ---------------------------------------------------------------- utils
 
 async def is_bot_admin(message):
@@ -249,32 +283,34 @@ async def extract_target(message: Message, args: str):
 # ---------------------------------------------------------------- handlers
 
 async def cmd_help(message: Message, args: str):
-    if SURF_ONLY:
+    surf_now = get_chat_surf_only(message.chat.id)
+    if surf_now:
         mode_note = (
             "В этом чате включён режим «только серф» — команды работают только через "
             "префикс «серф», например: серф бан 123. Обычные префиксы / . ! отключены.\n\n"
         )
     else:
         mode_note = (
-            "Префикс «серф» работает наравне с обычными: серф бан 123 или /бан 123.\n\n"
+            "Режим «только серф» выключен — работают префиксы / . ! и «серф». "
+            "Включить/выключить может админ командой «режим серф» / «mode серф».\n\n"
         )
     text = (
         "Я — модератор-бот. Команды (для админов):\n\n"
-        "Префиксы: / . ! или «серф» — например /ban, .ban, !варн, серф бан 123\n"
+        "Префиксы: / . ! или серф — например /ban, .ban, !варн, серф бан\n"
         f"{mode_note}"
         "Команды есть на английском и русском:\n\n"
         "Цель команды можно задать как:\n"
         "  • ответ на сообщение человека (реплай)\n"
         "  • @юзер (бот запомнит тех, кто писал в чат)\n"
         "  • числовой id пользователя\n\n"
-        "серф бан <цель> · /бан <цель> — забанить (только в этом чате)\n"
-        "серф разбан <цель> · /unban <цель> — разбанить\n"
-        "серф кик <цель> · /kick <цель> — кикнуть\n"
-        "серф мут [минуты] <цель> · /mute — лишить возможности писать\n"
-        "серф размут <цель> · /unmute — вернуть право писать\n"
-        "серф варн <цель> · /warn — выдать предупреждение\n"
-        "серф варны <цель> · /warns — показать предупреждения\n"
-        "серф очистить <цель> · /clearwarns — обнулить предупреждения\n\n"
+        "!бан <цель> · /бан <цель> — забанить (только в этом чате)\n"
+        "!разбан <цель> · /unban <цель> — разбанить\n"
+        "!кик <цель> · /kick <цель> — кикнуть\n"
+        "!мут [минуты] <цель> · /mute — лишить возможности писать\n"
+        "!размут <цель> · /unmute — вернуть право писать\n"
+        "!варн <цель> · /warn — выдать предупреждение\n"
+        "!варны <цель> · /warns — показать предупреждения\n"
+        "!очистить <цель> · /clearwarns — обнулить предупреждения\n\n"
         f"Автонаказания: {WARN_LIMIT_MUTE}+ предупреждений → мут на {MUTE_DURATION_MIN} мин, "
         f"{WARN_LIMIT_BAN}+ → бан."
     )
@@ -481,6 +517,22 @@ async def cmd_gbanlist(message: Message, args: str):
     await message.answer("Глобально забанены:\n" + "\n".join(lines))
 
 
+async def cmd_modesurf(message: Message, args: str):
+    if not (await is_user_admin(message)):
+        return await message.answer("Только администраторы чата могут использовать эту команду.")
+    enable = args != "off"
+    set_chat_surf_only(message.chat.id, enable)
+    if enable:
+        await message.answer(
+            "Режим «только серф» включён. Команды работают только с префиксом «серф» "
+            "(например: серф бан 123). Чтобы выключить — напиши «режим серф выкл»."
+        )
+    else:
+        await message.answer(
+            "Режим «только серф» выключен. Работают обычные префиксы / . ! и «серф»."
+        )
+
+
 HANDLERS = {
     "help": cmd_help,
     "ban": cmd_ban,
@@ -494,6 +546,7 @@ HANDLERS = {
     "gban": cmd_gban,
     "ungban": cmd_ungban,
     "gbanlist": cmd_gbanlist,
+    "modesurf": cmd_modesurf,
 }
 
 
@@ -530,7 +583,8 @@ async def route_commands(message: Message):
     if message.from_user and not message.from_user.is_bot:
         record_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
 
-    canonical, args = parse_command(message.text or "")
+    surf_only = get_chat_surf_only(message.chat.id)
+    canonical, args = parse_text(message.text or "", surf_only)
     if not canonical:
         return
     handler = HANDLERS[canonical]
