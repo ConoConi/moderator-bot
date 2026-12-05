@@ -242,11 +242,7 @@ async def cmd_help(message: Message, args: str):
         "/warn · /варн <цель> — выдать предупреждение\n"
         "/warns · /варны <цель> — показать предупреждения\n"
         "/clearwarns · /очистить <цель> — обнулить предупреждения\n\n"
-        "Владелец (только в личке с ботом):\n"
-        "/gban · /гбан <цель> — глобальный бан\n"
-        "/ungban · /разгбан <цель> — снять глобальный бан\n"
-        "/gbanlist · /гбанлист — список глобально забаненных\n\n"
-        f"Автонахказания: {WARN_LIMIT_MUTE}+ предупреждений → мут на {MUTE_DURATION_MIN} мин, "
+        f"Автонаказания: {WARN_LIMIT_MUTE}+ предупреждений → мут на {MUTE_DURATION_MIN} мин, "
         f"{WARN_LIMIT_BAN}+ → бан."
     )
     await message.answer(text)
@@ -261,7 +257,7 @@ async def cmd_ban(message: Message, args: str):
     if user_id is None:
         return await message.answer("Укажи, кого забанить: реплай, @юзер или числовой id.")
     if user_id == "not_found":
-        return await message.answer(f"Не знаю пользователя {name}. Он должен хоть раз написать в чат, или используй его числовой id.")
+        return await message.answer(f"Не знаю пользователя {name}. Он должен хоть раз написать в чат, либо используйте его числовой id.")
     try:
         await message.bot.ban_chat_member(message.chat.id, user_id)
         await message.answer(f"Пользователь {name} забанен.")
@@ -293,7 +289,7 @@ async def cmd_kick(message: Message, args: str):
     if user_id is None:
         return await message.answer("Укажи, кого кикнуть: реплай, @юзер или числовой id.")
     if user_id == "not_found":
-        return await message.answer(f"Не знаю пользователя {name}. Он должен написать в чат или укажи числовой id.")
+        return await message.answer(f"Не знаю пользователя {name}. Он должен написать в чат, либо используйте числовой id.")
     try:
         await message.bot.ban_chat_member(message.chat.id, user_id)
         await message.bot.unban_chat_member(message.chat.id, user_id)
@@ -317,7 +313,7 @@ async def cmd_mute(message: Message, args: str):
     if user_id is None:
         return await message.answer("Укажи, кого замутить: реплай, @юзер или числовой id.")
     if user_id == "not_found":
-        return await message.answer(f"Не знаю пользователя {name}. Он должен написать в чат или укажи числовой id.")
+        return await message.answer(f"Не знаю пользователя {name}. Он должен написать в чат, либо используйте числовой id.")
     until = datetime.now() + timedelta(minutes=minutes)
     mute_permissions = ChatPermissions(can_send_messages=False, can_send_media_messages=False)
     try:
