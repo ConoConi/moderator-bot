@@ -435,7 +435,6 @@ async def cmd_help(message: Message, args: str):
         f"Автонаказания: {WARN_LIMIT_MUTE}+ предупреждений → мут на {MUTE_DURATION_MIN} мин, "
         f"{WARN_LIMIT_BAN}+ → бан."
     )
-    )
     await message.answer(text)
 
 
