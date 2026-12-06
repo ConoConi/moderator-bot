@@ -23,8 +23,10 @@ SURF_ONLY = (os.environ.get("SURF_ONLY", "0") or "0").strip() in ("1", "true", "
 
 # Optional Supabase storage for global bans (survives redeploys).
 # Set SUPABASE_URL and SUPABASE_KEY to enable cloud storage; otherwise local sqlite is used.
-SUPABASE_URL = (os.environ.get("SUPABASE_URL", "") or "").rstrip("/")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "") or ""
+SUPABASE_URL = (os.environ.get("SUPABASE_URL", "") or "").strip().rstrip("/")
+if SUPABASE_URL.endswith("/rest/v1"):
+    SUPABASE_URL = SUPABASE_URL[: -len("/rest/v1")]
+SUPABASE_KEY = (os.environ.get("SUPABASE_KEY", "") or "").strip()
 USE_SUPABASE = bool(SUPABASE_URL and SUPABASE_KEY)
 
 # Warning accumulation limits
@@ -55,6 +57,7 @@ COMMAND_ALIASES = {
     "ungban": "ungban", "разгбан": "ungban",
     "gbanlist": "gbanlist", "гбанлист": "gbanlist",
     "myid": "myid", "мой id": "myid", "мойид": "myid",
+    "id": "id", "ид": "id", "getid": "id", "userid": "id", "кто это": "id",
 }
 
 
@@ -334,12 +337,22 @@ async def is_user_admin(message):
 
 
 async def extract_target(message: Message, args: str):
-    """Return (user_id, name). Supports: reply, numeric id, @username."""
+    """Return (user_id, name). Supports: reply, forwarded message, numeric id, @username."""
     if message.reply_to_message and message.reply_to_message.from_user:
         u = message.reply_to_message.from_user
         if not u.is_bot:
             record_user(u.id, u.username, u.full_name)
             return u.id, u.full_name
+
+    fwd_user = None
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        fwd_user = getattr(origin, "sender_user", None)
+    elif getattr(message, "forward_from", None) is not None:
+        fwd_user = message.forward_from
+    if fwd_user is not None and not fwd_user.is_bot:
+        record_user(fwd_user.id, fwd_user.username, fwd_user.full_name)
+        return fwd_user.id, fwd_user.full_name
 
     tokens = (args or "").split()
     for token in tokens:
@@ -368,6 +381,25 @@ async def cmd_myid(message: Message, args: str):
     await message.answer(f"Твой числовой id: {uid}")
 
 
+async def cmd_getid(message: Message, args: str):
+    """Anyone can look up the id of another user (reply / forward / @username)."""
+    user_id, name = await extract_target(message, args)
+    if user_id is None:
+        return await message.answer(
+            "Чей id нужен? Способы:\n"
+            "  • ответь на сообщение человека и напиши /id\n"
+            "  • перешли его сообщение и напиши /id\n"
+            "  • напиши /id @юзер (если он писал в чатах, где есть бот)"
+        )
+    if user_id == "not_found":
+        return await message.answer(
+            f"Такого @юзер я не знаю. Перешли его сообщение и напиши /id или укажи числовой id."
+        )
+    if isinstance(name, str) and name.startswith("id "):
+        return await message.answer(f"id: {user_id}")
+    return await message.answer(f"id: {user_id}\nИмя: {name}")
+
+
 async def cmd_help(message: Message, args: str):
     surf_now = get_chat_surf_only(message.chat.id)
     if surf_now:
@@ -390,16 +422,19 @@ async def cmd_help(message: Message, args: str):
         "  • ответ на сообщение человека\n"
         "  • @юзер (бот запомнит тех, кто писал в чат)\n"
         "  • числовой id пользователя\n\n"
-        "!бан <цель> · /бан <цель> — забанить (только в этом чате)\n"
+        "!id <цель> — узнать id человека (доступно всем)\n"
+        "!мой id · /myid — узнать свой id\n\n"
+        "!бан <цель> · /бан <цель> — забанить\n"
         "!разбан <цель> · /unban <цель> — разбанить\n"
         "!кик <цель> · /kick <цель> — кикнуть\n"
         "!мут [минуты] <цель> · /mute — лишить возможности писать\n"
         "!размут <цель> · /unmute — вернуть право писать\n"
         "!варн <цель> · /warn — выдать предупреждение\n"
         "!варны <цель> · /warns — показать предупреждения\n"
-        "!очистить <цель> · /clearwarns — обнулить предупреждения\n\n"
+        "!очистить <цель> · /clearwarns — обнулить все предупреждения\n\n"
         f"Автонаказания: {WARN_LIMIT_MUTE}+ предупреждений → мут на {MUTE_DURATION_MIN} мин, "
         f"{WARN_LIMIT_BAN}+ → бан."
+    )
     )
     await message.answer(text)
 
@@ -413,7 +448,7 @@ async def cmd_ban(message: Message, args: str):
     if user_id is None:
         return await message.answer("Укажи, кого забанить: реплай, @юзер или числовой id.")
     if user_id == "not_found":
-        return await message.answer(f"Не знаю пользователя {name}. Он должен хоть раз написать в чат, либо используйте его числовой id.")
+        return await message.answer(f"Не знаю пользователя {name}. Перешли его сообщение в чат или укажи числовой id.")
     try:
         await message.bot.ban_chat_member(message.chat.id, user_id)
         await message.answer(f"Пользователь {name} забанен.")
@@ -428,7 +463,7 @@ async def cmd_unban(message: Message, args: str):
     if user_id is None:
         return await message.answer("Укажи @юзер, числовой id или реплай, кого разбанить.")
     if user_id == "not_found":
-        return await message.answer(f"Не знаю пользователя {name}. Используй числовой id.")
+        return await message.answer(f"Не знаю пользователя {name}. Перешли его сообщение в чат или укажи числовой id.")
     try:
         await message.bot.unban_chat_member(message.chat.id, user_id)
         await message.answer(f"Пользователь {name} разбанен.")
@@ -445,7 +480,7 @@ async def cmd_kick(message: Message, args: str):
     if user_id is None:
         return await message.answer("Укажи, кого кикнуть: реплай, @юзер или числовой id.")
     if user_id == "not_found":
-        return await message.answer(f"Не знаю пользователя {name}. Он должен написать в чат, либо используйте числовой id.")
+        return await message.answer(f"Не знаю пользователя {name}. Перешли его сообщение в чат или укажи числовой id.")
     try:
         await message.bot.ban_chat_member(message.chat.id, user_id)
         await message.bot.unban_chat_member(message.chat.id, user_id)
@@ -638,6 +673,7 @@ HANDLERS = {
     "ungban": cmd_ungban,
     "gbanlist": cmd_gbanlist,
     "myid": cmd_myid,
+    "id": cmd_getid,
     "modesurf": cmd_modesurf,
 }
 
@@ -703,6 +739,10 @@ async def main():
     if not BOT_TOKEN:
         print("ERROR: TOKEN is not set. Add TOKEN to Railway Variables and redeploy.")
         return
+    if USE_SUPABASE:
+        print(f"Global bans storage: Supabase ({SUPABASE_URL})")
+    else:
+        print("Global bans storage: local sqlite (SUPABASE_URL/SUPABASE_KEY not set)")
     print("Bot started. Waiting for commands...")
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
