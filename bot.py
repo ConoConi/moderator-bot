@@ -20,6 +20,12 @@ OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)  # your numeric Telegram id
 # If "0" (default), the "серф" prefix still works alongside / . !
 SURF_ONLY = (os.environ.get("SURF_ONLY", "0") or "0").strip() in ("1", "true", "yes")
 
+# Optional Supabase storage for global bans (survives redeploys).
+# Set SUPABASE_URL and SUPABASE_KEY to enable cloud storage; otherwise local sqlite is used.
+SUPABASE_URL = (os.environ.get("SUPABASE_URL", "") or "").rstrip("/")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "") or ""
+USE_SUPABASE = bool(SUPABASE_URL and SUPABASE_KEY)
+
 # Warning accumulation limits
 WARN_LIMIT_MUTE = 3      # warnings after which the user is muted
 WARN_LIMIT_BAN = 5       # warnings after which the user is banned
@@ -188,7 +194,9 @@ def clear_warnings(chat_id, user_id):
         conn.commit()
 
 
-def add_global_ban(user_id, username, full_name):
+async def add_global_ban(user_id, username, full_name):
+    if USE_SUPABASE:
+        return await _sb_insert(user_id, username, full_name)
     with db_connect() as conn:
         conn.execute(
             """INSERT INTO global_bans (user_id, username, full_name) VALUES (?, ?, ?)
@@ -200,18 +208,71 @@ def add_global_ban(user_id, username, full_name):
         conn.commit()
 
 
-def remove_global_ban(user_id):
+async def remove_global_ban(user_id):
+    if USE_SUPABASE:
+        return await _sb_delete(user_id)
     with db_connect() as conn:
         conn.execute("DELETE FROM global_bans WHERE user_id=?", (user_id,))
         conn.commit()
 
 
-def is_global_banned(user_id):
+async def is_global_banned(user_id):
+    if USE_SUPABASE:
+        return await _sb_exists(user_id)
     with db_connect() as conn:
         row = conn.execute(
             "SELECT 1 FROM global_bans WHERE user_id=?", (user_id,)
         ).fetchone()
         return row is not None
+
+
+async def _sb_insert(user_id, username, full_name):
+    import aiohttp
+    payload = {"user_id": user_id, "username": username or "", "full_name": full_name or ""}
+    async with aiohttp.ClientSession() as s:
+        async with s.post(
+            f"{SUPABASE_URL}/rest/v1/global_bans",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}",
+                     "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates"},
+            json=payload,
+        ) as r:
+            return r.status < 300
+
+
+async def _sb_delete(user_id):
+    import aiohttp
+    async with aiohttp.ClientSession() as s:
+        async with s.delete(
+            f"{SUPABASE_URL}/rest/v1/global_bans?user_id=eq.{user_id}",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+        ) as r:
+            return r.status < 300
+
+
+async def _sb_exists(user_id):
+    import aiohttp
+    async with aiohttp.ClientSession() as s:
+        async with s.get(
+            f"{SUPABASE_URL}/rest/v1/global_bans?user_id=eq.{user_id}&select=user_id",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+        ) as r:
+            if r.status < 300:
+                data = await r.json()
+                return isinstance(data, list) and len(data) > 0
+            return False
+
+
+async def _sb_list():
+    import aiohttp
+    async with aiohttp.ClientSession() as s:
+        async with s.get(
+            f"{SUPABASE_URL}/rest/v1/global_bans?select=user_id,username,full_name&order=user_id",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+        ) as r:
+            if r.status < 300:
+                data = await r.json()
+                return data or []
+            return []
 
 
 def get_chat_surf_only(chat_id):
@@ -287,8 +348,7 @@ async def cmd_help(message: Message, args: str):
     if surf_now:
         mode_note = (
             "В этом чате включён режим «только серф» — команды работают только через "
-            "префикс «серф», например: серф бан. Обычные префиксы / . ! отключены."
-            "Выключить режим можно командой «режим серф выкл»\n\n"
+            "префикс «серф», например: серф бан 123. Обычные префиксы / . ! отключены.\n\n"
         )
     else:
         mode_note = (
@@ -297,21 +357,21 @@ async def cmd_help(message: Message, args: str):
         )
     text = (
         "Я — модератор-бот. Команды (для админов):\n\n"
-        "Префиксы: / . ! или серф — например /ban, .ban, !варн, серф бан\n"
+        "Префиксы: / . ! или «серф» — например /ban, .ban, !варн, серф бан 123\n"
         f"{mode_note}"
         "Команды есть на английском и русском:\n\n"
         "Цель команды можно задать как:\n"
         "  • ответ на сообщение человека (реплай)\n"
         "  • @юзер (бот запомнит тех, кто писал в чат)\n"
         "  • числовой id пользователя\n\n"
-        "!бан <цель> · /бан <цель> — забанить (только в этом чате)\n"
-        "!разбан <цель> · /unban <цель> — разбанить\n"
-        "!кик <цель> · /kick <цель> — кикнуть\n"
-        "!мут [минуты] <цель> · /mute — лишить возможности писать\n"
-        "!размут <цель> · /unmute — вернуть право писать\n"
-        "!варн <цель> · /warn — выдать предупреждение\n"
-        "!варны <цель> · /warns — показать предупреждения\n"
-        "!очистить <цель> · /clearwarns — обнулить предупреждения\n\n"
+        "серф бан <цель> · /бан <цель> — забанить (только в этом чате)\n"
+        "серф разбан <цель> · /unban <цель> — разбанить\n"
+        "серф кик <цель> · /kick <цель> — кикнуть\n"
+        "серф мут [минуты] <цель> · /mute — лишить возможности писать\n"
+        "серф размут <цель> · /unmute — вернуть право писать\n"
+        "серф варн <цель> · /warn — выдать предупреждение\n"
+        "серф варны <цель> · /warns — показать предупреждения\n"
+        "серф очистить <цель> · /clearwarns — обнулить предупреждения\n\n"
         f"Автонаказания: {WARN_LIMIT_MUTE}+ предупреждений → мут на {MUTE_DURATION_MIN} мин, "
         f"{WARN_LIMIT_BAN}+ → бан."
     )
@@ -485,7 +545,7 @@ async def cmd_gban(message: Message, args: str):
         return await message.answer("Укажи @юзер, числовой id или ответь на сообщение.")
     if user_id == "not_found":
         return await message.answer(f"Не знаю пользователя {name}.")
-    add_global_ban(user_id, name, name)
+    await add_global_ban(user_id, name, name)
     await message.answer(f"Пользователь {name} добавлен в глобальный бан. Он больше не сможет зайти в чаты с ботом.")
 
 
@@ -499,7 +559,7 @@ async def cmd_ungban(message: Message, args: str):
         return await message.answer("Укажи @юзер, числовой id или ответь на сообщение.")
     if user_id == "not_found":
         return await message.answer(f"Не знаю пользователя {name}.")
-    remove_global_ban(user_id)
+    await remove_global_ban(user_id)
     await message.answer(f"Глобальный бан снят с {name}.")
 
 
@@ -508,10 +568,14 @@ async def cmd_gbanlist(message: Message, args: str):
         return await message.answer("Доступно только владельцу бота.")
     if message.chat.type != "private":
         return await message.answer("Список доступен только в личных сообщениях с ботом.")
-    with db_connect() as conn:
-        rows = conn.execute(
-            "SELECT user_id, username, full_name FROM global_bans ORDER BY user_id"
-        ).fetchall()
+    if USE_SUPABASE:
+        data = await _sb_list()
+        rows = [(r.get("user_id"), r.get("username"), r.get("full_name")) for r in data]
+    else:
+        with db_connect() as conn:
+            rows = conn.execute(
+                "SELECT user_id, username, full_name FROM global_bans ORDER BY user_id"
+            ).fetchall()
     if not rows:
         return await message.answer("Глобальный бан пуст.")
     lines = [f"{u} — {f or u}" for u, un, f in rows]
@@ -561,7 +625,7 @@ async def on_join(message: Message):
             continue
         record_user(user.id, user.username, user.full_name)
         # global ban: block new joiners from any chat with the bot
-        if is_global_banned(user.id):
+        if await is_global_banned(user.id):
             try:
                 await message.bot.ban_chat_member(message.chat.id, user.id)
                 await message.bot.unban_chat_member(message.chat.id, user.id)
