@@ -15,7 +15,8 @@ except Exception:
 
 BOT_TOKEN = os.environ.get("TOKEN") or (getattr(_config, "TOKEN", "") if _config else "")
 DB_PATH = os.environ.get("DB_PATH", "warnings.db")
-OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)  # your numeric Telegram id (set on Railway)
+_cfg_owner = (getattr(_config, "OWNER_ID", None) if _config else None)
+OWNER_ID = int(os.environ.get("OWNER_ID", _cfg_owner) or 0)  # your numeric Telegram id (set on Railway)
 # If "1", commands work only with the "серф" prefix (e.g. "серф бан 123").
 # If "0" (default), the "серф" prefix still works alongside / . !
 SURF_ONLY = (os.environ.get("SURF_ONLY", "0") or "0").strip() in ("1", "true", "yes")
