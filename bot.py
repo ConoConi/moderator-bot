@@ -58,6 +58,11 @@ COMMAND_ALIASES = {
     "gbanlist": "gbanlist", "гбанлист": "gbanlist",
     "myid": "myid", "мой id": "myid", "мойид": "myid",
     "id": "id", "ид": "id", "getid": "id", "userid": "id", "кто это": "id",
+    "чат": "chatlock", "чатвыкл": "chatlock", "чатвкл": "chatlock",
+    "кто админ": "adminlist", "кто админы": "adminlist", "админы": "adminlist", "список админов": "adminlist",
+    "скрыть": "hidecreator", "скрыть создателя": "hidecreator",
+    "показать": "showcreator", "показать создателя": "showcreator",
+    "role": "role", "роль": "role", "роли": "role",
 }
 
 
@@ -81,6 +86,8 @@ def parse_text(text, surf_only=False):
             word = word.split("@")[0]
         args = parts[1] if len(parts) > 1 else ""
         canonical = COMMAND_ALIASES.get(word.lower())
+        if not canonical:
+            canonical = COMMAND_ALIASES.get(body.lower())
         return (canonical, args) if canonical else (None, None)
 
     # режим серф / mode серф toggle (always recognized)
@@ -104,6 +111,8 @@ def parse_text(text, surf_only=False):
         word = word.split("@")[0]
     args = parts[1] if len(parts) > 1 else ""
     canonical = COMMAND_ALIASES.get(word.lower())
+    if not canonical:
+        canonical = COMMAND_ALIASES.get(body.lower())
     return (canonical, args) if canonical else (None, None)
 
 
@@ -144,6 +153,26 @@ def db_connect():
         """CREATE TABLE IF NOT EXISTS chat_settings (
             chat_id INTEGER PRIMARY KEY,
             surf_only INTEGER
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS roles (
+            chat_id INTEGER,
+            user_id INTEGER,
+            level INTEGER,
+            PRIMARY KEY (chat_id, user_id)
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS chat_locks (
+            chat_id INTEGER PRIMARY KEY,
+            locked INTEGER
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS chat_flags (
+            chat_id INTEGER PRIMARY KEY,
+            hide_creator INTEGER
         )"""
     )
     return conn
@@ -316,6 +345,102 @@ def set_chat_surf_only(chat_id, enabled):
         conn.commit()
 
 
+# Admin hierarchy levels (independent from Telegram's own admin rights and rank).
+ROLE_OWNER = 4      # создатель
+ROLE_SENIOR = 3     # старший админ
+ROLE_ADMIN = 2      # админ
+ROLE_JUNIOR = 1     # младший админ
+ROLE_NONE = 0       # обычный участник
+ROLE_LEVELS = {"owner": ROLE_OWNER, "создатель": ROLE_OWNER, "создательница": ROLE_OWNER,
+               "senior": ROLE_SENIOR, "старший": ROLE_SENIOR,
+               "admin": ROLE_ADMIN, "админ": ROLE_ADMIN,
+               "junior": ROLE_JUNIOR, "младший": ROLE_JUNIOR}
+
+
+def get_role(chat_id, user_id):
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT level FROM roles WHERE chat_id=? AND user_id=?", (chat_id, user_id)
+        ).fetchone()
+        return row[0] if row else ROLE_NONE
+
+
+def set_role(chat_id, user_id, level):
+    if level <= ROLE_NONE:
+        with db_connect() as conn:
+            conn.execute("DELETE FROM roles WHERE chat_id=? AND user_id=?", (chat_id, user_id))
+            conn.commit()
+        return
+    with db_connect() as conn:
+        conn.execute(
+            """INSERT INTO roles (chat_id, user_id, level) VALUES (?, ?, ?)
+               ON CONFLICT(chat_id, user_id) DO UPDATE SET level=excluded.level""",
+            (chat_id, user_id, level),
+        )
+        conn.commit()
+
+
+async def user_level(message, user_id=None):
+    """Bot-internal admin level of a user in this chat (4=создатель ... 0=никто)."""
+    uid = user_id if user_id is not None else (message.from_user.id if message.from_user else 0)
+    if uid == OWNER_ID:
+        return ROLE_OWNER
+    role = get_role(message.chat.id, uid)
+    if role >= ROLE_JUNIOR:
+        return role
+    if message.chat.type in ("supergroup", "group"):
+        try:
+            member = await message.bot.get_chat_member(message.chat.id, uid)
+        except Exception:
+            return ROLE_NONE
+        if member.status == ChatMemberStatus.CREATOR:
+            return ROLE_OWNER
+        if member.status == ChatMemberStatus.ADMINISTRATOR:
+            return ROLE_SENIOR
+    return ROLE_NONE
+
+
+async def is_user_admin(message):
+    """Any of the bot's admin ranks (internal hierarchy), the owner, or Telegram admin."""
+    return (await user_level(message)) >= ROLE_JUNIOR
+
+
+def get_chat_locked(chat_id):
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT locked FROM chat_locks WHERE chat_id=?", (chat_id,)
+        ).fetchone()
+        return bool(row[0]) if row else False
+
+
+def set_chat_locked(chat_id, locked):
+    with db_connect() as conn:
+        conn.execute(
+            """INSERT INTO chat_locks (chat_id, locked) VALUES (?, ?)
+               ON CONFLICT(chat_id) DO UPDATE SET locked=excluded.locked""",
+            (chat_id, 1 if locked else 0),
+        )
+        conn.commit()
+
+
+def get_chat_hide_creator(chat_id):
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT hide_creator FROM chat_flags WHERE chat_id=?", (chat_id,)
+        ).fetchone()
+        return bool(row[0]) if row else False
+
+
+def set_chat_hide_creator(chat_id, hidden):
+    with db_connect() as conn:
+        conn.execute(
+            """INSERT INTO chat_flags (chat_id, hide_creator) VALUES (?, ?)
+               ON CONFLICT(chat_id) DO UPDATE SET hide_creator=excluded.hide_creator""",
+            (chat_id, 1 if hidden else 0),
+        )
+        conn.commit()
+
+
 # ---------------------------------------------------------------- utils
 
 async def is_bot_admin(message):
@@ -423,15 +548,22 @@ async def cmd_help(message: Message, args: str):
         "  • числовой id пользователя\n\n"
         "!id <цель> — узнать id человека (доступно всем)\n"
         "!мой id · /myid — узнать свой id\n"
-        "!бан <цель> · /ban <цель> — забанить\n"
-        "!разбан <цель> · /unban <цель> — разбанить\n"
-        "!кик <цель> · /kick <цель> — кикнуть\n"
-        "!мут [минуты] <цель> · /mute — лишить возможности писать\n"
-        "!размут <цель> · /unmute — вернуть право писать\n"
-        "!варн <цель> · /warn — выдать предупреждение\n"
-        "!варны <цель> · /warns — показать предупреждения\n"
-        "!очистить <цель> · /clearwarns — обнулить все предупреждения\n"
-        "!хелп · /help — вызвать помощь с командами\n\n"
+        "!чат вкл · /чат выкл — запретить/разрешить писать всем, кроме админов (старшие и выше)\n"
+        "!бан <цель> · /ban <цель> — забанить (админ+)\n"
+        "!разбан <цель> · /unban <цель> — разбанить (админ+)\n"
+        "!кик <цель> · /kick <цель> — кикнуть (админ+)\n"
+        "!мут [минуты] <цель> · /mute — лишить возможности писать (мл. админ+)\n"
+        "!размут <цель> · /unmute — вернуть право писать (мл. админ+)\n"
+        "!варн <цель> · /warn — выдать предупреждение (мл. админ+)\n"
+        "!варны <цель> · /warns — показать предупреждения (мл. админ+)\n"
+        "!очистить <цель> · /clearwarns — обнулить все предупреждения (админ+)\n"
+        "!роль <цель> <уровень> — назначить роль (только создатель)\n"
+        "!хелп · /help — вызвать помощь с командами\n"
+        "!кто админ — показать список админов группы (всем)\n"
+        "!скрыть создателя / !показать создателя — скрыть/показать себя в списке (только создатель)\n\n"
+        "Иерархия админов (внутренняя): создатель, старший админ, админ, младший админ.\n"
+        "Создатель — тот, кто создал группу. Создатель и старший — полный доступ;\n"
+        "админ — мут, варн, кик, бан; младший — мут, варн.\n"
         f"Автонаказания: {WARN_LIMIT_MUTE}+ предупреждений → мут на {MUTE_DURATION_MIN} мин, "
         f"{WARN_LIMIT_BAN}+ → бан."
     )
@@ -439,8 +571,8 @@ async def cmd_help(message: Message, args: str):
 
 
 async def cmd_ban(message: Message, args: str):
-    if not (await is_user_admin(message)):
-        return await message.answer("Только администраторы чата могут использовать эту команду.")
+    if (await user_level(message)) < ROLE_ADMIN:
+        return await message.answer("Недостаточно прав. Бан доступен админам и выше.")
     if not (await is_bot_admin(message)):
         return await message.answer("Выдай мне право блокировать участников в настройках группы.")
     user_id, name = await extract_target(message, args)
@@ -456,8 +588,8 @@ async def cmd_ban(message: Message, args: str):
 
 
 async def cmd_unban(message: Message, args: str):
-    if not (await is_user_admin(message)):
-        return await message.answer("Только администраторы чата могут использовать эту команду.")
+    if (await user_level(message)) < ROLE_ADMIN:
+        return await message.answer("Недостаточно прав. Разбан доступен админам и выше.")
     user_id, name = await extract_target(message, args)
     if user_id is None:
         return await message.answer("Укажи @юзер, числовой id или реплай, кого разбанить.")
@@ -471,8 +603,8 @@ async def cmd_unban(message: Message, args: str):
 
 
 async def cmd_kick(message: Message, args: str):
-    if not (await is_user_admin(message)):
-        return await message.answer("Только администраторы чата могут использовать эту команду.")
+    if (await user_level(message)) < ROLE_ADMIN:
+        return await message.answer("Недостаточно прав. Кик доступен админам и выше.")
     if not (await is_bot_admin(message)):
         return await message.answer("Выдай мне право блокировать участников.")
     user_id, name = await extract_target(message, args)
@@ -489,8 +621,8 @@ async def cmd_kick(message: Message, args: str):
 
 
 async def cmd_mute(message: Message, args: str):
-    if not (await is_user_admin(message)):
-        return await message.answer("Только администраторы чата могут использовать эту команду.")
+    if (await user_level(message)) < ROLE_JUNIOR:
+        return await message.answer("Недостаточно прав. Мут доступен младшим админам и выше.")
     if not (await is_bot_admin(message)):
         return await message.answer("Выдай мне право блокировать участников.")
     tokens = (args or "").split()
@@ -518,8 +650,8 @@ async def cmd_mute(message: Message, args: str):
 
 
 async def cmd_unmute(message: Message, args: str):
-    if not (await is_user_admin(message)):
-        return await message.answer("Только администраторы чата могут использовать эту команду.")
+    if (await user_level(message)) < ROLE_JUNIOR:
+        return await message.answer("Недостаточно прав. Размут доступен младшим админам и выше.")
     user_id, name = await extract_target(message, args)
     if user_id is None:
         return await message.answer("Укажи, кого размутить: реплай, @юзер или числовой id.")
@@ -537,8 +669,8 @@ async def cmd_unmute(message: Message, args: str):
 
 
 async def cmd_warn(message: Message, args: str):
-    if not (await is_user_admin(message)):
-        return await message.answer("Только администраторы чата могут использовать эту команду.")
+    if (await user_level(message)) < ROLE_JUNIOR:
+        return await message.answer("Недостаточно прав. Варн доступен младшим админам и выше.")
     if not (await is_bot_admin(message)):
         return await message.answer("Выдай мне право блокировать участников.")
     user_id, name = await extract_target(message, args)
@@ -568,8 +700,8 @@ async def cmd_warn(message: Message, args: str):
 
 
 async def cmd_warns(message: Message, args: str):
-    if not (await is_user_admin(message)):
-        return await message.answer("Только администраторы чата могут использовать эту команду.")
+    if (await user_level(message)) < ROLE_JUNIOR:
+        return await message.answer("Недостаточно прав. Варны доступны младшим админам и выше.")
     user_id, name = await extract_target(message, args)
     if user_id is None:
         return await message.answer("Укажи @юзер, числовой id или реплай.")
@@ -580,8 +712,8 @@ async def cmd_warns(message: Message, args: str):
 
 
 async def cmd_clearwarns(message: Message, args: str):
-    if not (await is_user_admin(message)):
-        return await message.answer("Только администраторы чата могут использовать эту команду.")
+    if (await user_level(message)) < ROLE_ADMIN:
+        return await message.answer("Недостаточно прав. Очистка варнов доступна админам и выше.")
     user_id, name = await extract_target(message, args)
     if user_id is None:
         return await message.answer("Укажи @юзер, числовой id или реплай.")
@@ -643,8 +775,8 @@ async def cmd_gbanlist(message: Message, args: str):
 
 
 async def cmd_modesurf(message: Message, args: str):
-    if not (await is_user_admin(message)):
-        return await message.answer("Только администраторы чата могут использовать эту команду.")
+    if (await user_level(message)) < ROLE_JUNIOR:
+        return await message.answer("Недостаточно прав. Режим серф переключают админы.")
     enable = args != "off"
     set_chat_surf_only(message.chat.id, enable)
     if enable:
@@ -656,6 +788,104 @@ async def cmd_modesurf(message: Message, args: str):
         await message.answer(
             "Режим «только серф» выключен. Работают обычные префиксы / . ! и «серф»."
         )
+
+
+async def cmd_chatlock(message: Message, args: str):
+    if (await user_level(message)) < ROLE_SENIOR:
+        return await message.answer("Недостаточно прав. Чат вкл/выкл доступен старшим админам и создателю.")
+    chan = message.chat.type
+    if chan not in ("supergroup", "group"):
+        return await message.answer("Команда работает только в группах.")
+    args = (args or "").strip().lower()
+    if args in ("вкл", "on", "1", ""):
+        locked = True
+        txt = "включён (общение для всех, кроме админов, запрещено)"
+    elif args in ("выкл", "off", "0"):
+        locked = False
+        txt = "выключен (все снова могут писать)"
+    else:
+        return await message.answer("Напиши «чат выкл» или «чат вкл».")
+    set_chat_locked(message.chat.id, locked)
+    await message.answer(f"Режим антирейдера {txt}.")
+
+
+async def cmd_role(message: Message, args: str):
+    if (await user_level(message)) < ROLE_OWNER:
+        return await message.answer("Назначать роли может только создатель.")
+    if message.chat.type not in ("supergroup", "group"):
+        return await message.answer("Команда работает только в группах.")
+    tokens = (args or "").split()
+    if len(tokens) < 1:
+        return await message.answer(
+            "Формат: /role <цель> <уровень>\n"
+            "Уровни: owner/создатель, senior/старший, admin/админ, junior/младший, none/снять."
+        )
+    target = " ".join(tokens[:-1])
+    level_name = tokens[-1].lower()
+    if level_name == "none" or level_name == "снять":
+        level = ROLE_NONE
+    else:
+        level = ROLE_LEVELS.get(level_name)
+        if level is None:
+            return await message.answer(
+                "Нет такого уровня. Допустимо: создатель, старший, админ, младший, снять."
+            )
+    user_id, name = await extract_target(message, target)
+    if user_id is None:
+        return await message.answer("Укажи цель: @юзер, числовой id или ответь на сообщение.")
+    if user_id == "not_found":
+        return await message.answer(f"Не знаю пользователя {name}.")
+    set_role(message.chat.id, user_id, level)
+    if level == ROLE_NONE:
+        await message.answer(f"Роль у {name} снята.")
+    else:
+        await message.answer(f"{name} теперь {level_name}.")
+
+
+async def cmd_adminlist(message: Message, args: str):
+    if message.chat.type not in ("supergroup", "group"):
+        return await message.answer("Список админов доступен только в группах.")
+    try:
+        admins = await message.bot.get_chat_administrators(message.chat.id)
+    except Exception:
+        return await message.answer("Не удалось получить список админов.")
+    hide = get_chat_hide_creator(message.chat.id)
+    lines = []
+    for m in admins:
+        if hide and m.status == ChatMemberStatus.CREATOR:
+            continue
+        uid = m.user.id if m.user else 0
+        if m.user and m.user.is_bot and uid == (message.bot.id if message.bot else -1):
+            continue
+        name = m.user.full_name if m.user and m.user.full_name else f"id {uid}"
+        mention = f"@{m.user.username}" if m.user and m.user.username else name
+        role = "создатель" if m.status == ChatMemberStatus.CREATOR else "админ"
+        lines.append(f"{role}: {mention}")
+    if hide:
+        lines.append("\n(создатель скрыт)")
+    if not lines:
+        lines.append("Админов не найдено.")
+    await message.answer("Администраторы группы:\n" + "\n".join(lines))
+
+
+async def cmd_hidecreator(message: Message, args: str):
+    lvl = await user_level(message)
+    if lvl < ROLE_OWNER:
+        return await message.answer("Скрыть создателя может только он сам.")
+    if message.chat.type not in ("supergroup", "group"):
+        return await message.answer("Команда работает только в группах.")
+    set_chat_hide_creator(message.chat.id, True)
+    await message.answer("Теперь создатель скрыт из списка админов.")
+
+
+async def cmd_showcreator(message: Message, args: str):
+    lvl = await user_level(message)
+    if lvl < ROLE_OWNER:
+        return await message.answer("Показать создателя может только он сам.")
+    if message.chat.type not in ("supergroup", "group"):
+        return await message.answer("Команда работает только в группах.")
+    set_chat_hide_creator(message.chat.id, False)
+    await message.answer("Создатель снова виден в списке админов.")
 
 
 HANDLERS = {
@@ -674,6 +904,11 @@ HANDLERS = {
     "myid": cmd_myid,
     "id": cmd_getid,
     "modesurf": cmd_modesurf,
+    "chatlock": cmd_chatlock,
+    "role": cmd_role,
+    "adminlist": cmd_adminlist,
+    "hidecreator": cmd_hidecreator,
+    "showcreator": cmd_showcreator,
 }
 
 
@@ -710,6 +945,15 @@ async def route_commands(message: Message):
     if message.from_user and not message.from_user.is_bot:
         record_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
 
+    # анти-рейдер: locked chat silenced for non-admins, commands included
+    if message.chat.type in ("supergroup", "group") and get_chat_locked(message.chat.id):
+        if not message.from_user or message.from_user.is_bot or (await user_level(message)) < ROLE_JUNIOR:
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            return
+
     surf_only = get_chat_surf_only(message.chat.id)
     canonical, args = parse_text(message.text or "", surf_only)
     if not canonical:
@@ -729,6 +973,14 @@ async def catch_all_messages(message: Message):
     # Remember everyone who writes (non-text messages / commands outside routing)
     if message.from_user and not message.from_user.is_bot:
         record_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
+
+    # анти-рейдер: when the chat is locked, delete non-admin messages
+    if message.chat.type in ("supergroup", "group") and get_chat_locked(message.chat.id):
+        if not message.from_user or message.from_user.is_bot or (await user_level(message)) < ROLE_JUNIOR:
+            try:
+                await message.delete()
+            except Exception:
+                pass
 
 
 dp.include_router(router)
