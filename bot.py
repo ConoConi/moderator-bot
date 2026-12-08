@@ -61,10 +61,29 @@ COMMAND_ALIASES = {
     "чат": "chatlock", "чатвыкл": "chatlock", "чатвкл": "chatlock",
     "кто админ": "adminlist", "кто админы": "adminlist", "админы": "adminlist", "список админов": "adminlist",
     "доступность": "availability", "доступность команд": "availability", "доступ": "availability",
+    "команды": "commands", "список команд": "commands", "все команды": "commands",
     "скрыть": "hidecreator", "скрыть создателя": "hidecreator",
     "показать": "showcreator", "показать создателя": "showcreator",
     "role": "role", "роль": "role", "роли": "role",
+    "снять роль": "unrole", "снять права": "unrole", "убрать роль": "unrole", "разжаловать": "unrole",
 }
+
+
+def _match_alias(body, lower):
+    """Return (canonical, args) for the longest known alias at the start of body."""
+    best = None
+    for alias, canonical in COMMAND_ALIASES.items():
+        lal = alias.lower()
+        if lower == lal:
+            return canonical, ""
+        if lower.startswith(lal + " ") and (best is None or len(lal) > len(best)):
+            best = (canonical, (lal + " "))
+            matched_alias_len = len(lal)
+    if best:
+        canon, _ = best
+        args = body[matched_alias_len:].strip()
+        return canon, args
+    return None, None
 
 
 def parse_text(text, surf_only=False):
@@ -81,15 +100,7 @@ def parse_text(text, surf_only=False):
         body = stripped[4:].strip()
         if not body:
             return None, None
-        parts = body.split(maxsplit=1)
-        word = parts[0]
-        if "@" in word:
-            word = word.split("@")[0]
-        args = parts[1] if len(parts) > 1 else ""
-        canonical = COMMAND_ALIASES.get(word.lower())
-        if not canonical:
-            canonical = COMMAND_ALIASES.get(body.lower())
-        return (canonical, args) if canonical else (None, None)
+        return _match_alias(body, body.lower())
 
     # режим серф / mode серф toggle (always recognized)
     if lower in ("режим серф", "режим серф вкл", "mode серф", "mode серф on"):
@@ -106,15 +117,7 @@ def parse_text(text, surf_only=False):
     body = stripped[1:].strip()
     if not body:
         return None, None
-    parts = body.split(maxsplit=1)
-    word = parts[0]
-    if "@" in word:
-        word = word.split("@")[0]
-    args = parts[1] if len(parts) > 1 else ""
-    canonical = COMMAND_ALIASES.get(word.lower())
-    if not canonical:
-        canonical = COMMAND_ALIASES.get(body.lower())
-    return (canonical, args) if canonical else (None, None)
+    return _match_alias(body, body.lower())
 
 
 # ---------------------------------------------------------------- database
@@ -539,33 +542,49 @@ async def cmd_help(message: Message, args: str):
             "Включить/выключить может админ командой «режим серф» / «mode серф».\n\n"
         )
     text = (
-        "Я — бот-антирейдер, созданный для того, чтобы предотвращать нежелательный спам сообщениями в чатах. Мои команды:\n\n"
-        "Префиксы: / . ! или серф — например /ban, .ban, !варн, серф бан\n"
-        "Для избежания путаницы с другими чат-ботами, включите «режим серф». Бот будет реагировать только на префикс серф\n\n"
+        "Я — бот-антирейдер, созданный для того, чтобы предотвращать нежелательный спам сообщениями в чатах.\n\n"
         f"{mode_note}"
+        "Префиксы: / . ! или серф — например /ban, .ban, !варн, серф бан\n"
         "Цель команды можно задать как:\n"
         "  • ответ на сообщение человека\n"
         "  • @юзер (бот запомнит тех, кто писал в чат)\n"
         "  • числовой id пользователя\n\n"
-        "!id <цель> — узнать id человека\n"
-        "!мой id · /myid — узнать свой id\n"
-        "!чат вкл · !чат выкл — запретить/разрешить писать всем, кроме админов\n"
-        "!бан <цель> · /ban <цель> — забанить\n"
-        "!разбан <цель> · /unban <цель> — разбанить\n"
-        "!кик <цель> · /kick <цель> — кикнуть\n"
-        "!мут [минуты] <цель> · /mute — лишить возможности писать\n"
-        "!размут <цель> · /unmute — вернуть право писать\n"
-        "!варн <цель> · /warn — выдать предупреждение\n"
-        "!варны <цель> · /warns — показать предупреждения\n"
-        "!очистить <цель> · /clearwarns — обнулить все предупреждения\n"
-        "!роль <цель> <уровень> — назначить роль\n"
-        "!хелп · /help — вызвать помощь с командами\n"
-        "!кто админ — показать список админов группы\n"
-        "!скрыть создателя / !показать создателя — скрыть/показать себя в списке\n"
-        "!доступность команд — что доступно каждому рангу\n\n"
-        "Кому какая команда доступна — смотрите в «доступность команд».\n"
+        "Полный список команд — «!команды».\n"
+        "Кому какая команда доступна — «!доступность команд».\n"
         f"Автонаказания: {WARN_LIMIT_MUTE}+ предупреждений → мут на {MUTE_DURATION_MIN} мин, "
         f"{WARN_LIMIT_BAN}+ → бан."
+    )
+    await message.answer(text)
+
+
+async def cmd_commands(message: Message, args: str):
+    text = (
+        "Список команд (работают с префиксами / . ! или «серф»):\n\n"
+        "📋 Информация:\n"
+        "!help | !помощь | !хелп — помощь\n"
+        "!команды — этот список\n"
+        "!id <цель> | !ид | !getid — узнать id человека\n"
+        "!мой id | !myid | !мойид — свой id\n"
+        "!кто админ | !админы — список админов группы\n"
+        "!доступность команд | !доступность <ранг> — что доступно рангу\n\n"
+        "🛑 Наказания (цель: реплай / @юзер / числовой id):\n"
+        "!мут [минуты] <цель> | !mute — запретить писать\n"
+        "!размут <цель> | !unmute — вернуть право писать\n"
+        "!варн <цель> | !warn — предупреждение\n"
+        "!варны <цель> | !warns — показать предупреждения\n"
+        "!бан <цель> | !ban — забанить\n"
+        "!разбан <цель> | !unban — разбанить\n"
+        "!кик <цель> | !kick — кикнуть\n"
+        "!очистить <цель> | !clearwarns — обнулить предупреждения\n\n"
+        "⚙️ Управление группой:\n"
+        "!чат выкл / !чат вкл — запретить/разрешить писать всем, кроме админов\n"
+        "!роль <цель> <уровень> | !role — назначить роль\n"
+        "!снять роль <цель> | !разжаловать — снять роль\n"
+        "!скрыть создателя / !показать создателя — скрыть/показать себя в списке\n\n"
+        "🌐 Глобальный бан (только владелец бота, в личке):\n"
+        "!гбан <цель> | !gban | !ungban | !разгбан | !гбанлист | !gbanlist\n\n"
+        "Уровни ролей: создатель, старший, админ, младший, снять.\n"
+        "Спецрежим: «режим серф» / «режим выкл»."
     )
     await message.answer(text)
 
@@ -842,6 +861,20 @@ async def cmd_role(message: Message, args: str):
         await message.answer(f"{name} теперь {level_name}.")
 
 
+async def cmd_unrole(message: Message, args: str):
+    if (await user_level(message)) < ROLE_OWNER:
+        return await message.answer("Снимать роли может только создатель.")
+    if message.chat.type not in ("supergroup", "group"):
+        return await message.answer("Команда работает только в группах.")
+    user_id, name = await extract_target(message, args or "")
+    if user_id is None:
+        return await message.answer("Укажи цель: @юзер, числовой id или ответь на сообщение.")
+    if user_id == "not_found":
+        return await message.answer(f"Не знаю пользователя {name}.")
+    set_role(message.chat.id, user_id, ROLE_NONE)
+    await message.answer(f"Роль у {name} снята.")
+
+
 async def cmd_adminlist(message: Message, args: str):
     if message.chat.type not in ("supergroup", "group"):
         return await message.answer("Список админов доступен только в группах.")
@@ -895,7 +928,7 @@ AVAIL = {
     "младший админ": ["мут", "размут", "варн", "варны"],
     "админ": ["бан", "разбан", "кик", "очистка варнов"],
     "старший админ": ["чат вкл/выкл"],
-    "создатель": ["назначение ролей", "скрыть/показать создателя"],
+    "создатель": ["назначение ролей", "снятие ролей", "скрыть/показать создателя"],
     "владелец бота": ["глобальный бан (в личке)"],
 }
 
@@ -941,6 +974,7 @@ def _rank_name(level):
 
 HANDLERS = {
     "help": cmd_help,
+    "commands": cmd_commands,
     "ban": cmd_ban,
     "unban": cmd_unban,
     "kick": cmd_kick,
@@ -957,6 +991,7 @@ HANDLERS = {
     "modesurf": cmd_modesurf,
     "chatlock": cmd_chatlock,
     "role": cmd_role,
+    "unrole": cmd_unrole,
     "adminlist": cmd_adminlist,
     "hidecreator": cmd_hidecreator,
     "showcreator": cmd_showcreator,
