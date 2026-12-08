@@ -204,6 +204,17 @@ def find_by_username(username):
         return row if row else None
 
 
+def get_user_info(user_id):
+    """Return (full_name, username) for a known user, or None."""
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT username, full_name FROM users WHERE user_id=?", (user_id,)
+        ).fetchone()
+        if not row:
+            return None
+        return row[1], row[0]
+
+
 def get_warn_count(chat_id, user_id):
     with db_connect() as conn:
         row = conn.execute(
@@ -382,6 +393,20 @@ def set_role(chat_id, user_id, level):
             (chat_id, user_id, level),
         )
         conn.commit()
+
+
+def get_roles(chat_id):
+    """All bot-assigned roles in a chat: {user_id: level}."""
+    with db_connect() as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS roles (
+                chat_id INTEGER, user_id INTEGER, level INTEGER,
+                PRIMARY KEY (chat_id, user_id))"""
+        )
+        rows = conn.execute(
+            "SELECT user_id, level FROM roles WHERE chat_id=?", (chat_id,)
+        ).fetchall()
+    return {u: lvl for u, lvl in rows}
 
 
 async def user_level(message, user_id=None):
@@ -878,27 +903,44 @@ async def cmd_unrole(message: Message, args: str):
 async def cmd_adminlist(message: Message, args: str):
     if message.chat.type not in ("supergroup", "group"):
         return await message.answer("Список админов доступен только в группах.")
-    try:
-        admins = await message.bot.get_chat_administrators(message.chat.id)
-    except Exception:
-        return await message.answer("Не удалось получить список админов.")
     hide = get_chat_hide_creator(message.chat.id)
+
+    # Who created the group (used only for "скрыть создателя").
+    tg_creator = None
+    try:
+        for m in await message.bot.get_chat_administrators(message.chat.id):
+            if m.user and m.status == ChatMemberStatus.CREATOR:
+                tg_creator = m.user.id
+                break
+    except Exception:
+        pass
+
+    level_label = {
+        ROLE_OWNER: "создатель",
+        ROLE_SENIOR: "старший админ",
+        ROLE_ADMIN: "админ",
+        ROLE_JUNIOR: "младший админ",
+    }
     lines = []
-    for m in admins:
-        if hide and m.status == ChatMemberStatus.CREATOR:
+    for uid, lvl in get_roles(message.chat.id).items():
+        if lvl < ROLE_JUNIOR:
             continue
-        uid = m.user.id if m.user else 0
-        if m.user and m.user.is_bot and uid == (message.bot.id if message.bot else -1):
+        if hide and uid == tg_creator:
             continue
-        name = m.user.full_name if m.user and m.user.full_name else f"id {uid}"
-        mention = f"@{m.user.username}" if m.user and m.user.username else name
-        role = "создатель" if m.status == ChatMemberStatus.CREATOR else "админ"
-        lines.append(f"{role}: {mention}")
-    if hide:
-        lines.append("\n(создатель скрыт)")
+        name = get_user_info(uid)
+        if name and name[1]:
+            mention = f"@{name[1]}"
+        elif name:
+            mention = name[0]
+        else:
+            mention = f"id {uid}"
+        lines.append(f"{level_label.get(lvl, 'роль')}: {mention}")
+    if hide and tg_creator is not None:
+        lines.append("\n(создатель группы скрыт)")
+
     if not lines:
-        lines.append("Админов не найдено.")
-    await message.answer("Администраторы группы:\n" + "\n".join(lines))
+        lines.append("Админов, назначенных в боте, пока нет.")
+    await message.answer("Администраторы группы (назначены в боте):\n" + "\n".join(lines))
 
 
 async def cmd_hidecreator(message: Message, args: str):
