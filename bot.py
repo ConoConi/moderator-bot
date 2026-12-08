@@ -1,4 +1,5 @@
 import asyncio
+import html
 import sqlite3
 import os
 from datetime import datetime, timedelta
@@ -472,6 +473,17 @@ def set_chat_hide_creator(chat_id, hidden):
 
 # ---------------------------------------------------------------- utils
 
+async def should_delete_locked(message):
+    """In anti-raid mode ('чат выкл'), a non-admin's message must be removed."""
+    if message.chat.type not in ("supergroup", "group"):
+        return False
+    if not get_chat_locked(message.chat.id):
+        return False
+    if not message.from_user or message.from_user.is_bot:
+        return False
+    return (await user_level(message)) < ROLE_JUNIOR
+
+
 async def is_bot_admin(message):
     me = await message.bot.get_chat_member(message.chat.id, message.bot.id)
     return me.status == ChatMemberStatus.ADMINISTRATOR and me.can_restrict_members
@@ -841,14 +853,14 @@ async def cmd_chatlock(message: Message, args: str):
     if chan not in ("supergroup", "group"):
         return await message.answer("Команда работает только в группах.")
     args = (args or "").strip().lower()
-    if args in ("вкл", "on", "1", ""):
+    if args in ("вкл", "on", "1"):
         locked = True
         txt = "включён (общение для всех, кроме админов, запрещено)"
     elif args in ("выкл", "off", "0"):
         locked = False
         txt = "выключен (все снова могут писать)"
     else:
-        return await message.answer("Напиши «чат выкл» или «чат вкл».")
+        return await message.answer("Укажи режим: «чат вкл» или «чат выкл».")
     set_chat_locked(message.chat.id, locked)
     await message.answer(f"Режим антирейдера {txt}.")
 
@@ -922,25 +934,36 @@ async def cmd_adminlist(message: Message, args: str):
         ROLE_JUNIOR: "младший админ",
     }
     lines = []
+    if tg_creator is not None and tg_creator not in get_roles(message.chat.id):
+        if not (hide and tg_creator is not None):
+            lines.append(f"создатель: {_admin_mention(tg_creator)}")
     for uid, lvl in get_roles(message.chat.id).items():
         if lvl < ROLE_JUNIOR:
             continue
         if hide and uid == tg_creator:
             continue
-        name = get_user_info(uid)
-        if name and name[1]:
-            mention = f"@{name[1]}"
-        elif name:
-            mention = name[0]
-        else:
-            mention = f"id {uid}"
-        lines.append(f"{level_label.get(lvl, 'роль')}: {mention}")
+        lines.append(f"{level_label.get(lvl, 'роль')}: {_admin_mention(uid)}")
     if hide and tg_creator is not None:
         lines.append("\n(создатель группы скрыт)")
 
     if not lines:
         lines.append("Админов, назначенных в боте, пока нет.")
-    await message.answer("Администраторы группы (назначены в боте):\n" + "\n".join(lines))
+    await message.answer(
+        "Администраторы группы (назначены в боте):\n" + "\n".join(lines),
+        parse_mode="HTML",
+    )
+
+
+def _admin_mention(uid):
+    """Mention a user by username without pinging them (no @-tag, no notification)."""
+    name = get_user_info(uid)
+    if name and name[1]:
+        uname = name[1]
+        label = name[0] if name[0] else f"@{uname}"
+        return f'<a href="https://t.me/{html.escape(uname)}">{html.escape(label)}</a>'
+    if name:
+        return f'<b>{html.escape(name[0])}</b> (id {uid})'
+    return f"id {uid}"
 
 
 async def cmd_hidecreator(message: Message, args: str):
@@ -1075,13 +1098,12 @@ async def route_commands(message: Message):
         record_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
 
     # анти-рейдер: locked chat silenced for non-admins, commands included
-    if message.chat.type in ("supergroup", "group") and get_chat_locked(message.chat.id):
-        if not message.from_user or message.from_user.is_bot or (await user_level(message)) < ROLE_JUNIOR:
-            try:
-                await message.delete()
-            except Exception:
-                pass
-            return
+    if await should_delete_locked(message):
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        return
 
     surf_only = get_chat_surf_only(message.chat.id)
     canonical, args = parse_text(message.text or "", surf_only)
@@ -1104,12 +1126,11 @@ async def catch_all_messages(message: Message):
         record_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
 
     # анти-рейдер: when the chat is locked, delete non-admin messages
-    if message.chat.type in ("supergroup", "group") and get_chat_locked(message.chat.id):
-        if not message.from_user or message.from_user.is_bot or (await user_level(message)) < ROLE_JUNIOR:
-            try:
-                await message.delete()
-            except Exception:
-                pass
+    if await should_delete_locked(message):
+        try:
+            await message.delete()
+        except Exception:
+            pass
 
 
 dp.include_router(router)
