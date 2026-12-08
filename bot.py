@@ -17,13 +17,11 @@ except Exception:
 BOT_TOKEN = os.environ.get("TOKEN") or (getattr(_config, "TOKEN", "") if _config else "")
 DB_PATH = os.environ.get("DB_PATH", "warnings.db")
 _cfg_owner = (getattr(_config, "OWNER_ID", None) if _config else None)
-OWNER_ID = int(os.environ.get("OWNER_ID", _cfg_owner) or 0)  # your numeric Telegram id (set on Railway)
+OWNER_ID = int(os.environ.get("OWNER_ID", _cfg_owner) or 0) 
 # If "1", commands work only with the "серф" prefix (e.g. "серф бан 123").
 # If "0" (default), the "серф" prefix still works alongside / . !
 SURF_ONLY = (os.environ.get("SURF_ONLY", "0") or "0").strip() in ("1", "true", "yes")
 
-# Optional Supabase storage for global bans (survives redeploys).
-# Set SUPABASE_URL and SUPABASE_KEY to enable cloud storage; otherwise local sqlite is used.
 SUPABASE_URL = (os.environ.get("SUPABASE_URL", "") or "").strip().rstrip("/")
 if SUPABASE_URL.endswith("/rest/v1"):
     SUPABASE_URL = SUPABASE_URL[: -len("/rest/v1")]
@@ -31,8 +29,8 @@ SUPABASE_KEY = (os.environ.get("SUPABASE_KEY", "") or "").strip()
 USE_SUPABASE = bool(SUPABASE_URL and SUPABASE_KEY)
 
 # Warning accumulation limits
-WARN_LIMIT_MUTE = 3      # warnings after which the user is muted
-WARN_LIMIT_BAN = 5       # warnings after which the user is banned
+WARN_LIMIT_MUTE = 3     
+WARN_LIMIT_BAN = 5       
 MUTE_DURATION_MIN = 60   # mute duration in minutes
 
 ADMIN_IDS = []  # Extra admins (comma-separated ids). Empty = chat admins only.
@@ -96,14 +94,14 @@ def parse_text(text, surf_only=False):
         return None, None
     lower = stripped.lower()
 
-    # "серф <command>" prefix (works always; the only way when surf_only is enabled)
+    # "серф <command>" prefix 
     if lower.startswith("серф "):
         body = stripped[4:].strip()
         if not body:
             return None, None
         return _match_alias(body, body.lower())
 
-    # режим серф / mode серф toggle (always recognized)
+    # режим серф / mode серф toggle 
     if lower in ("режим серф", "режим серф вкл", "mode серф", "mode серф on"):
         return "modesurf", "on"
     if lower in ("режим выкл", "режим серф выкл", "режим серф off", "mode off", "mode серф off"):
@@ -361,7 +359,7 @@ def set_chat_surf_only(chat_id, enabled):
         conn.commit()
 
 
-# Admin hierarchy levels (independent from Telegram's own admin rights and rank).
+# Admin hierarchy levels
 ROLE_OWNER = 4      # создатель
 ROLE_SENIOR = 3     # старший админ
 ROLE_ADMIN = 2      # админ
@@ -986,7 +984,7 @@ async def cmd_showcreator(message: Message, args: str):
     await message.answer("Создатель снова виден в списке админов.")
 
 
-# Commands available to every rank (display order matters).
+# Commands available to every rank 
 AVAIL_ORDER = ["все", "младший админ", "админ", "старший админ", "создатель", "владелец бота"]
 AVAIL = {
     "все": ["id", "мой id", "помощь/хелп", "кто админ", "доступность команд"],
