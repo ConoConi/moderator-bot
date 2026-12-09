@@ -1001,7 +1001,7 @@ async def _is_owner(message):
 
 async def cmd_gban(message: Message, args: str):
     if not (await _is_owner(message)):
-        return await message.answer("Доступно только владельцу бота.")
+        return
     if message.chat.type != "private":
         return await message.answer("Глобальный бан можно выдать только в личных сообщениях с ботом.")
     user_id, name = await extract_target(message, args)
@@ -1015,7 +1015,7 @@ async def cmd_gban(message: Message, args: str):
 
 async def cmd_ungban(message: Message, args: str):
     if not (await _is_owner(message)):
-        return await message.answer("Доступно только владельцу бота.")
+        return
     if message.chat.type != "private":
         return await message.answer("Снять глобальный бан можно только в личных сообщениях с ботом.")
     user_id, name = await extract_target(message, args)
@@ -1029,7 +1029,7 @@ async def cmd_ungban(message: Message, args: str):
 
 async def cmd_gbanlist(message: Message, args: str):
     if not (await _is_owner(message)):
-        return await message.answer("Доступно только владельцу бота.")
+        return
     if message.chat.type != "private":
         return await message.answer("Список доступен только в личных сообщениях с ботом.")
     if USE_SUPABASE:
@@ -1221,14 +1221,13 @@ async def cmd_showcreator(message: Message, args: str):
 
 
 # Commands available to every rank 
-AVAIL_ORDER = ["все", "младший админ", "админ", "старший админ", "создатель", "владелец бота"]
+AVAIL_ORDER = ["все", "младший админ", "админ", "старший админ", "создатель"]
 AVAIL = {
     "все": ["id", "мой id", "помощь/хелп", "кто админ", "доступность команд"],
     "младший админ": ["мут", "размут", "варн", "варны"],
     "админ": ["бан", "разбан", "кик", "очистка варнов"],
     "старший админ": ["чат вкл/выкл"],
     "создатель": ["назначение ролей", "снятие ролей", "скрыть/показать создателя"],
-    "владелец бота": ["глобальный бан (в личке)"],
 }
 
 
@@ -1252,7 +1251,7 @@ async def cmd_availability(message: Message, args: str):
                 break
     if key is None:
         return await message.answer(
-            "Нет такого ранга. Доступно: все, младший (админ), админ, старший (админ), создатель, владелец бота."
+            "Нет такого ранга. Доступно: все, младший (админ), админ, старший (админ), создатель."
         )
     rows = AVAIL[key]
     title = "Доступно всем" if key == "все" else f"Ранг «{key}»"
