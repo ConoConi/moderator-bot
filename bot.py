@@ -17,11 +17,13 @@ except Exception:
 BOT_TOKEN = os.environ.get("TOKEN") or (getattr(_config, "TOKEN", "") if _config else "")
 DB_PATH = os.environ.get("DB_PATH", "warnings.db")
 _cfg_owner = (getattr(_config, "OWNER_ID", None) if _config else None)
-OWNER_ID = int(os.environ.get("OWNER_ID", _cfg_owner) or 0) 
+OWNER_ID = int(os.environ.get("OWNER_ID", _cfg_owner) or 0)  # your numeric Telegram id (set on Railway)
 # If "1", commands work only with the "серф" prefix (e.g. "серф бан 123").
 # If "0" (default), the "серф" prefix still works alongside / . !
 SURF_ONLY = (os.environ.get("SURF_ONLY", "0") or "0").strip() in ("1", "true", "yes")
 
+# Optional Supabase storage for global bans (survives redeploys).
+# Set SUPABASE_URL and SUPABASE_KEY to enable cloud storage; otherwise local sqlite is used.
 SUPABASE_URL = (os.environ.get("SUPABASE_URL", "") or "").strip().rstrip("/")
 if SUPABASE_URL.endswith("/rest/v1"):
     SUPABASE_URL = SUPABASE_URL[: -len("/rest/v1")]
@@ -29,8 +31,8 @@ SUPABASE_KEY = (os.environ.get("SUPABASE_KEY", "") or "").strip()
 USE_SUPABASE = bool(SUPABASE_URL and SUPABASE_KEY)
 
 # Warning accumulation limits
-WARN_LIMIT_MUTE = 3     
-WARN_LIMIT_BAN = 5       
+WARN_LIMIT_MUTE = 3      # warnings after which the user is muted
+WARN_LIMIT_BAN = 5       # warnings after which the user is banned
 MUTE_DURATION_MIN = 60   # mute duration in minutes
 
 ADMIN_IDS = []  # Extra admins (comma-separated ids). Empty = chat admins only.
@@ -94,14 +96,14 @@ def parse_text(text, surf_only=False):
         return None, None
     lower = stripped.lower()
 
-    # "серф <command>" prefix 
+    # "серф <command>" prefix (works always; the only way when surf_only is enabled)
     if lower.startswith("серф "):
         body = stripped[4:].strip()
         if not body:
             return None, None
         return _match_alias(body, body.lower())
 
-    # режим серф / mode серф toggle 
+    # режим серф / mode серф toggle (always recognized)
     if lower in ("режим серф", "режим серф вкл", "mode серф", "mode серф on"):
         return "modesurf", "on"
     if lower in ("режим выкл", "режим серф выкл", "режим серф off", "mode off", "mode серф off"):
@@ -181,8 +183,15 @@ def db_connect():
     return conn
 
 
-def record_user(user_id, username, full_name):
+async def record_user(user_id, username, full_name):
     username = (username or "").lower().lstrip("@")
+    if USE_SUPABASE:
+        try:
+            ok = await _sb_users_upsert(user_id, username, full_name)
+            if ok:
+                return
+        except Exception:
+            pass
     with db_connect() as conn:
         conn.execute(
             """INSERT INTO users (user_id, username, full_name) VALUES (?, ?, ?)
@@ -194,8 +203,16 @@ def record_user(user_id, username, full_name):
         conn.commit()
 
 
-def find_by_username(username):
+async def find_by_username(username):
     username = (username or "").lower().lstrip("@")
+    if USE_SUPABASE:
+        try:
+            row = await _sb_users_by_username(username)
+            if row:
+                return row[0], row[1]
+            return None
+        except Exception:
+            pass
     with db_connect() as conn:
         row = conn.execute(
             "SELECT user_id, full_name FROM users WHERE username=?", (username,)
@@ -203,8 +220,15 @@ def find_by_username(username):
         return row if row else None
 
 
-def get_user_info(user_id):
+async def get_user_info(user_id):
     """Return (full_name, username) for a known user, or None."""
+    if USE_SUPABASE:
+        try:
+            nfo = await _sb_users_by_id(user_id)
+            if nfo:
+                return nfo
+        except Exception:
+            pass
     with db_connect() as conn:
         row = conn.execute(
             "SELECT username, full_name FROM users WHERE user_id=?", (user_id,)
@@ -214,7 +238,14 @@ def get_user_info(user_id):
         return row[1], row[0]
 
 
-def get_warn_count(chat_id, user_id):
+async def get_warn_count(chat_id, user_id):
+    if USE_SUPABASE:
+        try:
+            c = await _sb_warn_count(chat_id, user_id)
+            if c is not None:
+                return c
+        except Exception:
+            pass
     with db_connect() as conn:
         row = conn.execute(
             "SELECT count FROM warnings WHERE chat_id=? AND user_id=?",
@@ -223,7 +254,14 @@ def get_warn_count(chat_id, user_id):
         return row[0] if row else 0
 
 
-def add_warning(chat_id, user_id):
+async def add_warning(chat_id, user_id):
+    if USE_SUPABASE:
+        try:
+            ok = await _sb_warn_add(chat_id, user_id)
+            if ok:
+                return await get_warn_count(chat_id, user_id)
+        except Exception:
+            pass
     with db_connect() as conn:
         conn.execute(
             """INSERT INTO warnings (chat_id, user_id, count) VALUES (?, ?, 1)
@@ -231,10 +269,17 @@ def add_warning(chat_id, user_id):
             (chat_id, user_id),
         )
         conn.commit()
-    return get_warn_count(chat_id, user_id)
+    return await get_warn_count(chat_id, user_id)
 
 
-def clear_warnings(chat_id, user_id):
+async def clear_warnings(chat_id, user_id):
+    if USE_SUPABASE:
+        try:
+            ok = await _sb_warn_clear(chat_id, user_id)
+            if ok:
+                return
+        except Exception:
+            pass
     with db_connect() as conn:
         conn.execute(
             "DELETE FROM warnings WHERE chat_id=? AND user_id=?", (chat_id, user_id)
@@ -338,8 +383,179 @@ async def _sb_list():
             return []
 
 
-def get_chat_surf_only(chat_id):
+async def _sb_users_upsert(user_id, username, full_name):
+    import aiohttp
+    payload = {"user_id": user_id, "username": username or "", "full_name": full_name or ""}
+    async with aiohttp.ClientSession() as s:
+        async with s.post(
+            f"{SUPABASE_URL}/rest/v1/users",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}",
+                     "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates"},
+            json=payload,
+        ) as r:
+            return r.status < 300
+
+
+async def _sb_users_by_id(user_id):
+    import aiohttp
+    async with aiohttp.ClientSession() as s:
+        async with s.get(
+            f"{SUPABASE_URL}/rest/v1/users?user_id=eq.{user_id}&select=username,full_name",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+        ) as r:
+            if r.status < 300:
+                data = await r.json()
+                if isinstance(data, list) and data:
+                    row = data[0]
+                    return (row.get("full_name") or None, row.get("username") or None)
+            return None
+
+
+async def _sb_users_by_username(username):
+    import aiohttp
+    async with aiohttp.ClientSession() as s:
+        async with s.get(
+            f"{SUPABASE_URL}/rest/v1/users?username=eq.{username}&select=user_id,full_name",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+        ) as r:
+            if r.status < 300:
+                data = await r.json()
+                if isinstance(data, list) and data:
+                    row = data[0]
+                    return (row.get("user_id"), row.get("full_name"))
+            return None
+
+
+async def _sb_warn_count(chat_id, user_id):
+    import aiohttp
+    async with aiohttp.ClientSession() as s:
+        async with s.get(
+            f"{SUPABASE_URL}/rest/v1/warnings?chat_id=eq.{chat_id}&user_id=eq.{user_id}&select=count",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+        ) as r:
+            if r.status < 300:
+                data = await r.json()
+                if isinstance(data, list) and data:
+                    return int(data[0].get("count") or 0)
+            return None
+
+
+async def _sb_warn_add(chat_id, user_id):
+    import aiohttp
+    async with aiohttp.ClientSession() as s:
+        # read current count
+        cur = None
+        async with s.get(
+            f"{SUPABASE_URL}/rest/v1/warnings?chat_id=eq.{chat_id}&user_id=eq.{user_id}&select=count",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+        ) as r:
+            if r.status < 300:
+                data = await r.json()
+                if isinstance(data, list) and data:
+                    cur = int(data[0].get("count") or 0)
+        next_count = (cur or 0) + 1
+        payload = {"chat_id": chat_id, "user_id": user_id, "count": next_count}
+        async with s.post(
+            f"{SUPABASE_URL}/rest/v1/warnings",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}",
+                     "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates"},
+            json=payload,
+        ) as r:
+            return r.status < 300
+
+
+async def _sb_warn_clear(chat_id, user_id):
+    import aiohttp
+    async with aiohttp.ClientSession() as s:
+        async with s.delete(
+            f"{SUPABASE_URL}/rest/v1/warnings?chat_id=eq.{chat_id}&user_id=eq.{user_id}",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+        ) as r:
+            return r.status < 300
+
+
+async def _sb_role_get(chat_id, user_id):
+    import aiohttp
+    async with aiohttp.ClientSession() as s:
+        async with s.get(
+            f"{SUPABASE_URL}/rest/v1/roles?chat_id=eq.{chat_id}&user_id=eq.{user_id}&select=level",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+        ) as r:
+            if r.status < 300:
+                data = await r.json()
+                if isinstance(data, list) and data:
+                    return int(data[0].get("level") or 0)
+            return None
+
+
+async def _sb_role_set(chat_id, user_id, level):
+    import aiohttp
+    async with aiohttp.ClientSession() as s:
+        if level <= 0:
+            async with s.delete(
+                f"{SUPABASE_URL}/rest/v1/roles?chat_id=eq.{chat_id}&user_id=eq.{user_id}",
+                headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+            ) as r:
+                return r.status < 300
+        payload = {"chat_id": chat_id, "user_id": user_id, "level": level}
+        async with s.post(
+            f"{SUPABASE_URL}/rest/v1/roles",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}",
+                     "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates"},
+            json=payload,
+        ) as r:
+            return r.status < 300
+
+
+async def _sb_roles_all(chat_id):
+    import aiohttp
+    async with aiohttp.ClientSession() as s:
+        async with s.get(
+            f"{SUPABASE_URL}/rest/v1/roles?chat_id=eq.{chat_id}&select=user_id,level",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+        ) as r:
+            if r.status < 300:
+                data = await r.json()
+                return [(int(d.get("user_id")), int(d.get("level") or 0)) for d in (data or [])]
+            return None
+
+
+async def _sb_chat_setting(chat_id, table, column):
+    import aiohttp
+    async with aiohttp.ClientSession() as s:
+        async with s.get(
+            f"{SUPABASE_URL}/rest/v1/{table}?chat_id=eq.{chat_id}&select={column}",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+        ) as r:
+            if r.status < 300:
+                data = await r.json()
+                if isinstance(data, list) and data:
+                    return data[0].get(column)
+            return None
+
+
+async def _sb_chat_upsert(chat_id, table, column, value):
+    import aiohttp
+    payload = {"chat_id": chat_id, column: 1 if value else 0}
+    async with aiohttp.ClientSession() as s:
+        async with s.post(
+            f"{SUPABASE_URL}/rest/v1/{table}",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}",
+                     "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates"},
+            json=payload,
+        ) as r:
+            return r.status < 300
+
+
+async def get_chat_surf_only(chat_id):
     """Return Surf-only mode for a chat. Falls back to the global SURF_ONLY default."""
+    if USE_SUPABASE:
+        try:
+            v = await _sb_chat_setting(chat_id, "chat_settings", "surf_only")
+            if v is not None:
+                return bool(v)
+        except Exception:
+            pass
     with db_connect() as conn:
         row = conn.execute(
             "SELECT surf_only FROM chat_settings WHERE chat_id=?", (chat_id,)
@@ -349,7 +565,14 @@ def get_chat_surf_only(chat_id):
     return SURF_ONLY
 
 
-def set_chat_surf_only(chat_id, enabled):
+async def set_chat_surf_only(chat_id, enabled):
+    if USE_SUPABASE:
+        try:
+            ok = await _sb_chat_upsert(chat_id, "chat_settings", "surf_only", enabled)
+            if ok:
+                return
+        except Exception:
+            pass
     with db_connect() as conn:
         conn.execute(
             """INSERT INTO chat_settings (chat_id, surf_only) VALUES (?, ?)
@@ -359,7 +582,7 @@ def set_chat_surf_only(chat_id, enabled):
         conn.commit()
 
 
-# Admin hierarchy levels
+# Admin hierarchy levels (independent from Telegram's own admin rights and rank).
 ROLE_OWNER = 4      # создатель
 ROLE_SENIOR = 3     # старший админ
 ROLE_ADMIN = 2      # админ
@@ -371,7 +594,14 @@ ROLE_LEVELS = {"owner": ROLE_OWNER, "создатель": ROLE_OWNER, "созд�
                "junior": ROLE_JUNIOR, "младший": ROLE_JUNIOR}
 
 
-def get_role(chat_id, user_id):
+async def get_role(chat_id, user_id):
+    if USE_SUPABASE:
+        try:
+            v = await _sb_role_get(chat_id, user_id)
+            if v is not None:
+                return v
+        except Exception:
+            pass
     with db_connect() as conn:
         row = conn.execute(
             "SELECT level FROM roles WHERE chat_id=? AND user_id=?", (chat_id, user_id)
@@ -379,7 +609,14 @@ def get_role(chat_id, user_id):
         return row[0] if row else ROLE_NONE
 
 
-def set_role(chat_id, user_id, level):
+async def set_role(chat_id, user_id, level):
+    if USE_SUPABASE:
+        try:
+            ok = await _sb_role_set(chat_id, user_id, level)
+            if ok:
+                return
+        except Exception:
+            pass
     if level <= ROLE_NONE:
         with db_connect() as conn:
             conn.execute("DELETE FROM roles WHERE chat_id=? AND user_id=?", (chat_id, user_id))
@@ -394,8 +631,15 @@ def set_role(chat_id, user_id, level):
         conn.commit()
 
 
-def get_roles(chat_id):
+async def get_roles(chat_id):
     """All bot-assigned roles in a chat: {user_id: level}."""
+    if USE_SUPABASE:
+        try:
+            data = await _sb_roles_all(chat_id)
+            if data is not None:
+                return {int(u): int(l) for u, l in data}
+        except Exception:
+            pass
     with db_connect() as conn:
         conn.execute(
             """CREATE TABLE IF NOT EXISTS roles (
@@ -413,7 +657,7 @@ async def user_level(message, user_id=None):
     uid = user_id if user_id is not None else (message.from_user.id if message.from_user else 0)
     if uid == OWNER_ID:
         return ROLE_OWNER
-    role = get_role(message.chat.id, uid)
+    role = await get_role(message.chat.id, uid)
     if role >= ROLE_JUNIOR:
         return role
     if message.chat.type in ("supergroup", "group"):
@@ -433,7 +677,14 @@ async def is_user_admin(message):
     return (await user_level(message)) >= ROLE_JUNIOR
 
 
-def get_chat_locked(chat_id):
+async def get_chat_locked(chat_id):
+    if USE_SUPABASE:
+        try:
+            v = await _sb_chat_setting(chat_id, "chat_locks", "locked")
+            if v is not None:
+                return bool(v)
+        except Exception:
+            pass
     with db_connect() as conn:
         row = conn.execute(
             "SELECT locked FROM chat_locks WHERE chat_id=?", (chat_id,)
@@ -441,7 +692,14 @@ def get_chat_locked(chat_id):
         return bool(row[0]) if row else False
 
 
-def set_chat_locked(chat_id, locked):
+async def set_chat_locked(chat_id, locked):
+    if USE_SUPABASE:
+        try:
+            ok = await _sb_chat_upsert(chat_id, "chat_locks", "locked", locked)
+            if ok:
+                return
+        except Exception:
+            pass
     with db_connect() as conn:
         conn.execute(
             """INSERT INTO chat_locks (chat_id, locked) VALUES (?, ?)
@@ -451,7 +709,14 @@ def set_chat_locked(chat_id, locked):
         conn.commit()
 
 
-def get_chat_hide_creator(chat_id):
+async def get_chat_hide_creator(chat_id):
+    if USE_SUPABASE:
+        try:
+            v = await _sb_chat_setting(chat_id, "chat_flags", "hide_creator")
+            if v is not None:
+                return bool(v)
+        except Exception:
+            pass
     with db_connect() as conn:
         row = conn.execute(
             "SELECT hide_creator FROM chat_flags WHERE chat_id=?", (chat_id,)
@@ -459,7 +724,14 @@ def get_chat_hide_creator(chat_id):
         return bool(row[0]) if row else False
 
 
-def set_chat_hide_creator(chat_id, hidden):
+async def set_chat_hide_creator(chat_id, hidden):
+    if USE_SUPABASE:
+        try:
+            ok = await _sb_chat_upsert(chat_id, "chat_flags", "hide_creator", hidden)
+            if ok:
+                return
+        except Exception:
+            pass
     with db_connect() as conn:
         conn.execute(
             """INSERT INTO chat_flags (chat_id, hide_creator) VALUES (?, ?)
@@ -475,7 +747,7 @@ async def should_delete_locked(message):
     """In anti-raid mode ('чат выкл'), a non-admin's message must be removed."""
     if message.chat.type not in ("supergroup", "group"):
         return False
-    if not get_chat_locked(message.chat.id):
+    if not await get_chat_locked(message.chat.id):
         return False
     if not message.from_user or message.from_user.is_bot:
         return False
@@ -505,7 +777,7 @@ async def extract_target(message: Message, args: str):
     if message.reply_to_message and message.reply_to_message.from_user:
         u = message.reply_to_message.from_user
         if not u.is_bot:
-            record_user(u.id, u.username, u.full_name)
+            await record_user(u.id, u.username, u.full_name)
             return u.id, u.full_name
 
     fwd_user = None
@@ -515,7 +787,7 @@ async def extract_target(message: Message, args: str):
     elif getattr(message, "forward_from", None) is not None:
         fwd_user = message.forward_from
     if fwd_user is not None and not fwd_user.is_bot:
-        record_user(fwd_user.id, fwd_user.username, fwd_user.full_name)
+        await record_user(fwd_user.id, fwd_user.username, fwd_user.full_name)
         return fwd_user.id, fwd_user.full_name
 
     tokens = (args or "").split()
@@ -525,12 +797,12 @@ async def extract_target(message: Message, args: str):
 
     for e in (message.entities or []):
         if e.type == "text_mention" and e.user and not e.user.is_bot:
-            record_user(e.user.id, e.user.username, e.user.full_name)
+            await record_user(e.user.id, e.user.username, e.user.full_name)
             return e.user.id, e.user.full_name
 
     for token in tokens:
         if token.startswith("@"):
-            found = find_by_username(token)
+            found = await find_by_username(token)
             if found:
                 return found[0], found[1]
             return "not_found", token
@@ -565,7 +837,7 @@ async def cmd_getid(message: Message, args: str):
 
 
 async def cmd_help(message: Message, args: str):
-    surf_now = get_chat_surf_only(message.chat.id)
+    surf_now = await get_chat_surf_only(message.chat.id)
     if surf_now:
         mode_note = (
             "В этом чате включён режим «только серф» — команды работают только через "
@@ -732,12 +1004,12 @@ async def cmd_warn(message: Message, args: str):
         return await message.answer("Укажи, кого предупредить: реплай, @юзер или числовой id.")
     if user_id == "not_found":
         return await message.answer(f"Не знаю пользователя {name}. Он должен написать в чат, или используй числовой id.")
-    count = add_warning(message.chat.id, user_id)
+    count = await add_warning(message.chat.id, user_id)
     await message.answer(f"{name}: предупреждение {count}.")
     if count >= WARN_LIMIT_BAN:
         try:
             await message.bot.ban_chat_member(message.chat.id, user_id)
-            clear_warnings(message.chat.id, user_id)
+            await clear_warnings(message.chat.id, user_id)
             await message.answer(f"{name} забанен (достигнут лимит {WARN_LIMIT_BAN}).")
         except Exception as e:
             await message.answer(f"Не удалось забанить: {e}")
@@ -761,7 +1033,7 @@ async def cmd_warns(message: Message, args: str):
         return await message.answer("Укажи @юзер, числовой id или реплай.")
     if user_id == "not_found":
         return await message.answer(f"Не знаю пользователя {name}. Используй числовой id.")
-    count = get_warn_count(message.chat.id, user_id)
+    count = await get_warn_count(message.chat.id, user_id)
     await message.answer(f"У {name} предупреждений: {count} / {WARN_LIMIT_BAN}.")
 
 
@@ -773,7 +1045,7 @@ async def cmd_clearwarns(message: Message, args: str):
         return await message.answer("Укажи @юзер, числовой id или реплай.")
     if user_id == "not_found":
         return await message.answer(f"Не знаю пользователя {name}. Используй числовой id.")
-    clear_warnings(message.chat.id, user_id)
+    await clear_warnings(message.chat.id, user_id)
     await message.answer(f"Предупреждения {name} обнулены.")
 
 
@@ -832,7 +1104,7 @@ async def cmd_modesurf(message: Message, args: str):
     if (await user_level(message)) < ROLE_JUNIOR:
         return await message.answer("Недостаточно прав. Режим серф переключают админы.")
     enable = args != "off"
-    set_chat_surf_only(message.chat.id, enable)
+    await set_chat_surf_only(message.chat.id, enable)
     if enable:
         await message.answer(
             "Режим «только серф» включён. Команды работают только с префиксом «серф» "
@@ -859,7 +1131,7 @@ async def cmd_chatlock(message: Message, args: str):
         txt = "выключен (все снова могут писать)"
     else:
         return await message.answer("Укажи режим: «чат вкл» или «чат выкл».")
-    set_chat_locked(message.chat.id, locked)
+    await set_chat_locked(message.chat.id, locked)
     await message.answer(f"Режим антирейдера {txt}.")
 
 
@@ -889,7 +1161,7 @@ async def cmd_role(message: Message, args: str):
         return await message.answer("Укажи цель: @юзер, числовой id или ответь на сообщение.")
     if user_id == "not_found":
         return await message.answer(f"Не знаю пользователя {name}.")
-    set_role(message.chat.id, user_id, level)
+    await set_role(message.chat.id, user_id, level)
     if level == ROLE_NONE:
         await message.answer(f"Роль у {name} снята.")
     else:
@@ -906,14 +1178,14 @@ async def cmd_unrole(message: Message, args: str):
         return await message.answer("Укажи цель: @юзер, числовой id или ответь на сообщение.")
     if user_id == "not_found":
         return await message.answer(f"Не знаю пользователя {name}.")
-    set_role(message.chat.id, user_id, ROLE_NONE)
+    await set_role(message.chat.id, user_id, ROLE_NONE)
     await message.answer(f"Роль у {name} снята.")
 
 
 async def cmd_adminlist(message: Message, args: str):
     if message.chat.type not in ("supergroup", "group"):
         return await message.answer("Список админов доступен только в группах.")
-    hide = get_chat_hide_creator(message.chat.id)
+    hide = await get_chat_hide_creator(message.chat.id)
 
     # Who created the group (used only for "скрыть создателя").
     tg_creator = None
@@ -932,15 +1204,16 @@ async def cmd_adminlist(message: Message, args: str):
         ROLE_JUNIOR: "младший админ",
     }
     lines = []
-    if tg_creator is not None and tg_creator not in get_roles(message.chat.id):
+    roles = await get_roles(message.chat.id)
+    if tg_creator is not None and tg_creator not in roles:
         if not (hide and tg_creator is not None):
-            lines.append(f"создатель: {_admin_mention(tg_creator)}")
-    for uid, lvl in get_roles(message.chat.id).items():
+            lines.append(f"создатель: {await _admin_mention(tg_creator)}")
+    for uid, lvl in roles.items():
         if lvl < ROLE_JUNIOR:
             continue
         if hide and uid == tg_creator:
             continue
-        lines.append(f"{level_label.get(lvl, 'роль')}: {_admin_mention(uid)}")
+        lines.append(f"{level_label.get(lvl, 'роль')}: {await _admin_mention(uid)}")
     if hide and tg_creator is not None:
         lines.append("\n(создатель группы скрыт)")
 
@@ -952,9 +1225,9 @@ async def cmd_adminlist(message: Message, args: str):
     )
 
 
-def _admin_mention(uid):
+async def _admin_mention(uid):
     """Mention a user by username without pinging them (no @-tag, no notification)."""
-    name = get_user_info(uid)
+    name = await get_user_info(uid)
     if name and name[1]:
         uname = name[1]
         label = name[0] if name[0] else f"@{uname}"
@@ -970,7 +1243,7 @@ async def cmd_hidecreator(message: Message, args: str):
         return await message.answer("Скрыть создателя может только он сам.")
     if message.chat.type not in ("supergroup", "group"):
         return await message.answer("Команда работает только в группах.")
-    set_chat_hide_creator(message.chat.id, True)
+    await set_chat_hide_creator(message.chat.id, True)
     await message.answer("Теперь создатель скрыт из списка админов.")
 
 
@@ -980,11 +1253,11 @@ async def cmd_showcreator(message: Message, args: str):
         return await message.answer("Показать создателя может только он сам.")
     if message.chat.type not in ("supergroup", "group"):
         return await message.answer("Команда работает только в группах.")
-    set_chat_hide_creator(message.chat.id, False)
+    await set_chat_hide_creator(message.chat.id, False)
     await message.answer("Создатель снова виден в списке админов.")
 
 
-# Commands available to every rank 
+# Commands available to every rank (display order matters).
 AVAIL_ORDER = ["все", "младший админ", "админ", "старший админ", "создатель", "владелец бота"]
 AVAIL = {
     "все": ["id", "мой id", "помощь/хелп", "кто админ", "доступность команд"],
@@ -1070,7 +1343,7 @@ async def on_join(message: Message):
             if not (me.status == ChatMemberStatus.ADMINISTRATOR and me.can_restrict_members):
                 await message.answer("Выдайте мне права администратора, чтобы я мог модерировать.")
             continue
-        record_user(user.id, user.username, user.full_name)
+        await record_user(user.id, user.username, user.full_name)
         # global ban: block new joiners from any chat with the bot
         if await is_global_banned(user.id):
             try:
@@ -1082,7 +1355,7 @@ async def on_join(message: Message):
             except Exception:
                 pass
             continue
-        count = get_warn_count(message.chat.id, user.id)
+        count = await get_warn_count(message.chat.id, user.id)
         if count >= WARN_LIMIT_BAN:
             try:
                 await message.bot.ban_chat_member(message.chat.id, user.id)
@@ -1093,7 +1366,7 @@ async def on_join(message: Message):
 @router.message(F.text)
 async def route_commands(message: Message):
     if message.from_user and not message.from_user.is_bot:
-        record_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
+        await record_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
 
     # анти-рейдер: locked chat silenced for non-admins, commands included
     if await should_delete_locked(message):
@@ -1103,7 +1376,7 @@ async def route_commands(message: Message):
             pass
         return
 
-    surf_only = get_chat_surf_only(message.chat.id)
+    surf_only = await get_chat_surf_only(message.chat.id)
     canonical, args = parse_text(message.text or "", surf_only)
     if not canonical:
         return
@@ -1121,7 +1394,7 @@ async def route_commands(message: Message):
 async def catch_all_messages(message: Message):
     # Remember everyone who writes (non-text messages / commands outside routing)
     if message.from_user and not message.from_user.is_bot:
-        record_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
+        await record_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
 
     # анти-рейдер: when the chat is locked, delete non-admin messages
     if await should_delete_locked(message):
