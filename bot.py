@@ -167,12 +167,6 @@ def db_connect():
         )"""
     )
     conn.execute(
-        """CREATE TABLE IF NOT EXISTS chat_locks (
-            chat_id INTEGER PRIMARY KEY,
-            locked INTEGER
-        )"""
-    )
-    conn.execute(
         """CREATE TABLE IF NOT EXISTS chat_flags (
             chat_id INTEGER PRIMARY KEY,
             hide_creator INTEGER
@@ -675,38 +669,6 @@ async def is_user_admin(message):
     return (await user_level(message)) >= ROLE_JUNIOR
 
 
-async def get_chat_locked(chat_id):
-    if USE_SUPABASE:
-        try:
-            v = await _sb_chat_setting(chat_id, "chat_locks", "locked")
-            if v is not None:
-                return bool(v)
-        except Exception:
-            pass
-    with db_connect() as conn:
-        row = conn.execute(
-            "SELECT locked FROM chat_locks WHERE chat_id=?", (chat_id,)
-        ).fetchone()
-        return bool(row[0]) if row else False
-
-
-async def set_chat_locked(chat_id, locked):
-    if USE_SUPABASE:
-        try:
-            ok = await _sb_chat_upsert(chat_id, "chat_locks", "locked", locked)
-            if ok:
-                return
-        except Exception:
-            pass
-    with db_connect() as conn:
-        conn.execute(
-            """INSERT INTO chat_locks (chat_id, locked) VALUES (?, ?)
-               ON CONFLICT(chat_id) DO UPDATE SET locked=excluded.locked""",
-            (chat_id, 1 if locked else 0),
-        )
-        conn.commit()
-
-
 async def get_chat_hide_creator(chat_id):
     if USE_SUPABASE:
         try:
@@ -740,17 +702,6 @@ async def set_chat_hide_creator(chat_id, hidden):
 
 
 # ---------------------------------------------------------------- utils
-
-async def should_delete_locked(message):
-    """In anti-raid mode ('чат выкл'), a non-admin's message must be removed."""
-    if message.chat.type not in ("supergroup", "group"):
-        return False
-    if not await get_chat_locked(message.chat.id):
-        return False
-    if not message.from_user or message.from_user.is_bot:
-        return False
-    return (await user_level(message)) < ROLE_JUNIOR
-
 
 async def is_bot_admin(message):
     me = await message.bot.get_chat_member(message.chat.id, message.bot.id)
@@ -1117,17 +1068,35 @@ async def cmd_chatlock(message: Message, args: str):
     chan = message.chat.type
     if chan not in ("supergroup", "group"):
         return await message.answer("Команда работает только в группах.")
+    if not (await is_bot_admin(message)):
+        return await message.answer("Выдай мне права администратора в настройках группы, чтобы я мог менять права участников.")
     args = (args or "").strip().lower()
     if args in ("вкл", "on", "1"):
-        locked = True
-        txt = "включён (общение для всех, кроме админов, запрещено)"
-    elif args in ("выкл", "off", "0"):
-        locked = False
+        # разрешить писать всем (стандартные права)
+        perms = ChatPermissions()
         txt = "выключен (все снова могут писать)"
+    elif args in ("выкл", "off", "0"):
+        # запретить текст и медиа для всех, кроме админов Telegram
+        perms = ChatPermissions(
+            can_send_messages=False,
+            can_send_audios=False,
+            can_send_documents=False,
+            can_send_photos=False,
+            can_send_videos=False,
+            can_send_video_notes=False,
+            can_send_voice_notes=False,
+            can_send_polls=False,
+            can_send_other_messages=False,
+            can_add_web_page_previews=False,
+        )
+        txt = "включён (писать могут только админы Telegram)"
     else:
         return await message.answer("Укажи режим: «чат вкл» или «чат выкл».")
-    await set_chat_locked(message.chat.id, locked)
-    await message.answer(f"Режим антирейдера {txt}.")
+    try:
+        await message.bot.set_chat_permissions(message.chat.id, perms)
+        await message.answer(f"Режим антирейдера {txt}.")
+    except Exception as e:
+        await message.answer(f"Не удалось изменить права: {e}")
 
 
 async def cmd_role(message: Message, args: str):
@@ -1361,14 +1330,6 @@ async def route_commands(message: Message):
     if message.from_user and not message.from_user.is_bot:
         await record_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
 
-    # анти-рейдер: locked chat silenced for non-admins, commands included
-    if await should_delete_locked(message):
-        try:
-            await message.delete()
-        except Exception:
-            pass
-        return
-
     surf_only = await get_chat_surf_only(message.chat.id)
     canonical, args = parse_text(message.text or "", surf_only)
     if not canonical:
@@ -1388,13 +1349,6 @@ async def catch_all_messages(message: Message):
     # Remember everyone who writes (non-text messages / commands outside routing)
     if message.from_user and not message.from_user.is_bot:
         await record_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
-
-    # анти-рейдер: when the chat is locked, delete non-admin messages
-    if await should_delete_locked(message):
-        try:
-            await message.delete()
-        except Exception:
-            pass
 
 
 dp.include_router(router)
