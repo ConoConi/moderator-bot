@@ -65,6 +65,8 @@ COMMAND_ALIASES = {
     "показать": "showcreator", "показать создателя": "showcreator",
     "role": "role", "роль": "role", "роли": "role",
     "снять роль": "unrole", "снять права": "unrole", "убрать роль": "unrole", "разжаловать": "unrole",
+    "режим серф": "modesurf", "режим серф вкл": "modesurf", "mode серф": "modesurf", "mode серф on": "modesurf",
+    "режим выкл": "modesurf", "режим серф выкл": "modesurf", "режим серф off": "modesurf", "mode off": "modesurf", "mode серф off": "modesurf",
 }
 
 
@@ -116,7 +118,12 @@ def parse_text(text, surf_only=False):
     body = stripped[1:].strip()
     if not body:
         return None, None
-    return _match_alias(body, body.lower())
+    bl = body.lower()
+    if bl in ("режим серф", "режим серф вкл", "mode серф", "mode серф on"):
+        return "modesurf", "on"
+    if bl in ("режим выкл", "режим серф выкл", "режим серф off", "mode off", "mode серф off"):
+        return "modesurf", "off"
+    return _match_alias(body, bl)
 
 
 # ---------------------------------------------------------------- database
@@ -1049,7 +1056,7 @@ async def cmd_gbanlist(message: Message, args: str):
 async def cmd_modesurf(message: Message, args: str):
     if (await user_level(message)) < ROLE_JUNIOR:
         return await message.answer("Недостаточно прав. Режим серф переключают админы.")
-    enable = args != "off"
+    enable = not any(w in (args or "").lower() for w in ("off", "выкл"))
     await set_chat_surf_only(message.chat.id, enable)
     if enable:
         await message.answer(
